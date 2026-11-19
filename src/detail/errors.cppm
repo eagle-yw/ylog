@@ -105,22 +105,34 @@ auto safe_err_handler(F&& handler, std::string_view message) -> void {
     }
 }
 
-// 把一次可能抛出的调用收敛成一次上报：异常文本交给 on_failure，调用方继续工作。
+// 把一次可能抛出的调用收敛成一次上报，并回答「调用有没有完成」：异常文本交给
+// on_failure，调用方继续工作。
+//
+// 返回值是成败的唯一判据，文本只用于描述。两者不能互换：适配器可以抛
+// std::runtime_error("")，此时「文本为空」与「调用成功」是两件事。交给 on_failure
+// 的文本因此保证非空，空诊断换成固定占位，不把空串留给上报格式串。
+//
 // 必须是模板：-fno-exceptions 下 try/catch 的语义检查发生在实例化期，
 // 被 if constexpr 丢弃的分支才不会报「exception handling disabled」。
 export template <typename Action, typename OnFailure>
-auto guard_call(Action&& action, OnFailure&& on_failure) -> void {
+auto guard_call(Action&& action, OnFailure&& on_failure) -> bool {
     if constexpr (exceptions_enabled) {
         try {
             std::invoke(action);
+            return true;
         } catch (const std::exception& failure) {
             // 上报本身也在热路径上：handler 再抛一次不能把异常带出去。
-            safe_err_handler(on_failure, std::string_view(failure.what()));
+            auto what = std::string_view(failure.what());
+            safe_err_handler(on_failure,
+                             what.empty() ? std::string_view{"异常（无诊断文本）"} : what);
+            return false;
         } catch (...) {
             safe_err_handler(on_failure, std::string_view("未知异常"));
+            return false;
         }
     } else {
         std::invoke(action);
+        return true;
     }
 }
 

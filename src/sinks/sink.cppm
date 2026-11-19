@@ -246,14 +246,17 @@ public:
 
     // 异步路径：单个 sink 失败只回调一次并跳过，不影响其它 sink。
     // 连续失败只上报一次，该 sink 下一次写成功即复位。
+    //
+    // 成败只看 guard_call 的返回值：诊断文本是描述，不是状态。按文本判定会把
+    // 抛 std::runtime_error("") 的适配器当成成功，既不上报又复位失败锁存。
     template <typename OnFailure>
     auto write(const Message& message, OnFailure&& on_failure) -> void {
         for (auto index = std::size_t{0}; index < sinks_.size(); ++index) {
             auto failure = std::string{};
-            ylog_detail_errors::guard_call(
+            auto delivered = ylog_detail_errors::guard_call(
                 [this, index, &message] { sinks_[index].write(message); },
                 [&failure](std::string_view why) { failure = std::string(why); });
-            if (failure.empty()) {
+            if (delivered) {
                 failing_[index].reset();
                 continue;
             }
@@ -271,6 +274,7 @@ public:
     }
 
     // flush 失败每次都回调：只有显式 flush 才走到这里，频率由调用方控制。
+    // 它不参与失败锁存，所以只看文本（保证非空）而不需要成败标志。
     template <typename OnFailure>
     auto flush(OnFailure&& on_failure) -> void {
         for (auto& sink : sinks_) {

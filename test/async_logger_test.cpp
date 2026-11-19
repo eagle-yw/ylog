@@ -822,6 +822,71 @@ TEST(AsyncLoggerTest, SinkFailureReportsAgainAfterSuccessfulWrite) {
     EXPECT_EQ(view.snapshot().size(), 3u);
 }
 
+// 失败的判据是「投递有没有完成」，不是「诊断文本非空」：适配器抛 std::runtime_error("")
+// 时文本为空，按文本判定的实现会把它当成功——既不上报，又顺手复位连续失败锁存。
+TEST(AsyncLoggerTest, EmptyDiagnosticIsStillADeliveryFailure) {
+    struct EmptyDiagnosticSink {
+        auto write(std::string_view) -> void { throw std::runtime_error(""); }
+        auto flush() -> void {}
+    };
+
+    auto state = std::make_shared<AsyncRecordingSink::State>();
+    auto view = AsyncRecordingSink{state};
+    auto reports = ErrorReports{std::make_shared<ErrorReports::State>()};
+
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "async",
+        .err_handler = reports.handler(),
+        .sinks = ylog::make_sinks(ylog::AnySink{EmptyDiagnosticSink{}, "%v"},
+                                  ylog::AnySink{view, "%v"})});
+
+    logger.info({}, "a");
+    logger.info({}, "b");
+    logger.info({}, "c");
+
+    ASSERT_TRUE(view.wait_for(3, std::chrono::milliseconds(1000)))
+        << "空诊断异常后工作线程没有继续投递";
+
+    auto reported = reports.snapshot();
+    ASSERT_EQ(reported.size(), 1u) << "空诊断的失败被当成成功：没有上报";
+    EXPECT_NE(reported[0].find("sink 写入失败"), std::string::npos) << reported[0];
+    EXPECT_EQ(view.snapshot().size(), 3u);
+}
+
+// 锁存只在投递真的成功时复位：空诊断的失败不算成功，所以分界落在成功的那一次。
+TEST(AsyncLoggerTest, EmptyDiagnosticFailureKeepsTheFailureLatch) {
+    struct FlakyDiagnosticSink {
+        std::shared_ptr<int> calls = std::make_shared<int>(0);
+
+        auto write(std::string_view) -> void {
+            if (++*calls != 2) {  // 1、3 失败且不带文本，2 成功
+                throw std::runtime_error("");
+            }
+        }
+        auto flush() -> void {}
+    };
+
+    auto state = std::make_shared<AsyncRecordingSink::State>();
+    auto view = AsyncRecordingSink{state};
+    auto reports = ErrorReports{std::make_shared<ErrorReports::State>()};
+
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "async",
+        .err_handler = reports.handler(),
+        .sinks = ylog::make_sinks(ylog::AnySink{FlakyDiagnosticSink{}, "%v"},
+                                  ylog::AnySink{view, "%v"})});
+
+    logger.info({}, "a");
+    logger.info({}, "b");
+    logger.info({}, "c");
+
+    ASSERT_TRUE(view.wait_for(3, std::chrono::milliseconds(1000)));
+
+    auto reported = reports.snapshot();
+    ASSERT_EQ(reported.size(), 2u) << "两段空诊断失败应各上报一次，中间的成功才复位状态";
+    EXPECT_EQ(view.snapshot().size(), 3u);
+}
+
 TEST(AsyncLoggerTest, HandlerExceptionDoesNotKillWorker) {
     struct ThrowingHandler {
         auto operator()(std::string_view) const -> void { throw std::runtime_error("handler"); }
