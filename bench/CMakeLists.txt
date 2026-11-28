@@ -52,3 +52,44 @@ target_link_libraries(bench_formatter PRIVATE bench_support benchmark::benchmark
 
 add_executable(bench_io io_bench.cpp)
 target_link_libraries(bench_io PRIVATE bench_support benchmark::benchmark)
+
+# 火焰图采样：进程内 SIGPROF 采样，不依赖 perf / CAP_PERFMON（见 profiler.cppm）。
+add_executable(bench_profile profile_bench.cpp)
+
+target_sources(bench_profile
+    PRIVATE FILE_SET CXX_MODULES FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/profiler.cppm
+)
+
+target_link_libraries(bench_profile PRIVATE bench_support)
+
+# 帧名来自动态符号表；缺了它火焰图里只剩「模块 + 偏移」。
+target_link_options(bench_profile PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-rdynamic>
+)
+
+# 可选测试条目，label=profile：常规套件用 `ctest -LE profile` 跳过它们，
+# 需要火焰图时用 `ctest -L profile` 单独触发。CPU 与墙钟各出一张图。
+# 未找到 Python3 则不注册。
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    foreach(clock cpu wall)
+        if(clock STREQUAL "wall")
+            set(test_name flamegraph_wall)
+        else()
+            set(test_name flamegraph)
+        endif()
+        add_test(NAME ${test_name}
+            COMMAND ${CMAKE_COMMAND}
+                -DPROFILE_EXECUTABLE=$<TARGET_FILE:bench_profile>
+                -DPYTHON_EXECUTABLE=${Python3_EXECUTABLE}
+                -DRENDERER=${CMAKE_CURRENT_SOURCE_DIR}/flamegraph.py
+                -DOUTPUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/flamegraph
+                -DPROFILE_CLOCK=${clock}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/run_flamegraph.cmake
+        )
+        set_tests_properties(${test_name} PROPERTIES LABELS profile TIMEOUT 300)
+    endforeach()
+else()
+    message(STATUS "未找到 Python3，跳过火焰图测试条目")
+endif()

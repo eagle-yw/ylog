@@ -166,14 +166,17 @@ int main(int argc, char* argv[]) {
 
 #if defined(__linux__)
         // 文件系统开销的对照组：写 /dev/null 仍有 write(2)，但没有落盘。
+        // 统一 pattern "%v"：否则时间戳格式化的差价会被记到“写盘”账上。
         auto* dev_null_st = keep(
-            owners, bench::make_logger("dev_null_st", ylog::AnySink{ylog::FileSink{"/dev/null"}}));
+            owners,
+            bench::make_logger("dev_null_st", ylog::AnySink{ylog::FileSink{"/dev/null"}, "%v"}));
         benchmark::RegisterBenchmark("/dev/null_st", bench_logger<ylog::Logger>, dev_null_st)
             ->UseRealTime()
             ->Unit(benchmark::kMicrosecond);
 
         auto* dev_null_mt = keep(
-            owners, bench::make_logger("dev_null_mt", ylog::AnySink{ylog::FileSink{"/dev/null"}}));
+            owners,
+            bench::make_logger("dev_null_mt", ylog::AnySink{ylog::FileSink{"/dev/null"}, "%v"}));
         benchmark::RegisterBenchmark("/dev/null_mt", bench_logger<ylog::Logger>, dev_null_mt)
             ->Threads(static_cast<int>(threads))
             ->UseRealTime()

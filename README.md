@@ -111,7 +111,7 @@ ctest --test-dir out/build/gcc16-noexc --output-on-failure
 
 ```sh
 cmake --preset gcc16-bench
-cmake --build --preset gcc16-bench --target bench_throughput bench_async bench_latency bench_formatter bench_io
+cmake --build --preset gcc16-bench --target bench_throughput bench_async bench_latency bench_formatter bench_io bench_profile
 
 ./out/build/gcc16-bench/bench/bench_throughput 250000 4
 ./out/build/gcc16-bench/bench/bench_async 1000000 10 8192 3
@@ -137,6 +137,71 @@ ylog 没有 backtrace 与编译期关闭的宏，相应场景缺省；组件的 
 pattern 的对照行，差值即格式化成本）。历史上 `bench_throughput` / `bench_latency`
 的 null 行用 `%v`、文件行用默认 pattern，两行不可比，会把时间戳格式化的成本
 记到写盘账上。
+
+### 火焰图
+
+`bench_profile` 在进程内用 `SIGPROF` + `backtrace` 采样异步日志路径，产出
+FlameGraph 的折叠栈；`flamegraph.py` 用标准库把它渲染成自包含 SVG。它不依赖
+`perf` 或 `CAP_PERFMON`——受限容器里 `perf event` 常被内核拒绝，这个方案只需
+普通用户权限。
+
+两种采样时钟：
+
+- **CPU**（默认）：`ITIMER_PROF` 按进程 CPU 时间计时。精度是 `1/CLK_TCK`（常见
+  10ms），信号可能投递给任意未阻塞线程，阻塞帧与线程占比是近似值。回答「CPU 花在哪」。
+  图的标题会标注「进程级近似」，`main` / `thread <tid>` 根下混有阻塞与系统调用开销，
+  不要当作精确的每线程 CPU 归属引用。
+- **墙钟**（`--wall`）：给每个线程各建一个 `CLOCK_MONOTONIC` 定时器
+  （1ms，`SIGEV_THREAD_ID` 定向投递），线程被独立采样，阻塞在 `pthread_cond_wait`
+  等处的墙钟时间会直接出现。回答「时间花在哪」。启动后新建的线程约 100ms 内由
+  扫描线程补上（扫描线程自身不采样），短命线程可能整段错过。
+
+每个样本都带线程根（`main` / `thread <tid>`），火焰图最底层就是线程拆分：CPU
+模式按近似 CPU 样本，墙钟模式按真实墙钟样本。默认负载 2000 万条，墙钟模式约
+产出 2–3 万个样本，约 2000 样本/秒；长时间采样需要调大 `--capacity`（默认
+65536，缓冲满时会在 stderr 明确告警，不再静默丢弃）。
+
+产出的 SVG 在浏览器里打开是可交互的：悬停显示完整函数名与自身/子树耗时，
+点击帧下钻缩放，搜索框高亮匹配并用回车定位到最近公共祖先；「返回上级」「重置」
+控制视图。纵向按标准火焰图排布——根（外层入口，调用少）贴底，越往里越热的帧越靠上。
+图下方的 **Top 自身耗时（flat）** 表格按自身样本排序，直接给出热点函数；顶部有
+百分比坐标与网格。以 `<img>` 嵌入或不执行脚本时，退化为静态火焰图（标签按帧宽截断）。
+
+未知地址交给系统 `addr2line` 解析（缺失时保留 `[模块 + 偏移]`）。有独立调试文件时
+会按 build-id 自动使用，优先 `/usr/lib/debug/.build-id/`，其次用户缓存
+`~/.cache/ylog-flamegraph/debug/<build-id>.debug`；此时中间帧也能直接实名，不再需要
+近似。没有调试信息时，只有落在符号 size 区间内、或落在叶子帧且紧邻符号起点的地址
+才给实名，后者加 `~` 前缀表示近似，中间帧保留偏移，避免把线程入口误标成别的函数。
+缺调试文件时可加 `--fetch-debug`，按 `DEBUGINFOD_URLS`（Arch 默认
+`https://debuginfod.archlinux.org`）拉取到用户缓存，无需 root。
+`--no-resolve` 可关闭解析，`--palette hot` 切换暖色。
+
+```sh
+# 可选 ctest 条目（label=profile）一步到位，CPU 与墙钟各出一张图：
+ctest --test-dir out/build/gcc16-bench -L profile --output-on-failure
+# → bench/flamegraph/flamegraph.svg        (CPU)
+# → bench/flamegraph/flamegraph-wall.svg   (墙钟)
+
+# 或手动跑指定负载与模式（长跑时用 --capacity 调大采样缓冲）：
+./out/build/gcc16-bench/bench/bench_profile /tmp/cpu.folded 20000000
+./out/build/gcc16-bench/bench/bench_profile /tmp/wall.folded 20000000 --wall --capacity 200000
+python3 bench/flamegraph.py /tmp/wall.folded /tmp/wall.svg \
+    --binary out/build/gcc16-bench/bench/bench_profile \
+    --title "Ylog 墙钟耗时分布" --metric 墙钟样本 --width 1800
+```
+
+常规功能测试用 `ctest -LE profile` 跳过这两条采样。采样只覆盖用户态栈，帧名来自
+动态符号表（链接时 `-rdynamic`）；`-O3` 下小函数多已内联，火焰图会把它们归并到
+外层调用，这是采样剖析的固有口径，不是漏采。
+
+CPU 模式的阻塞帧与线程占比是近似值（进程级时钟 + 任意线程投递）；要看真实的等待
+时间用墙钟模式。需要精确的 off-CPU / 内核栈归因时，在允许 `perf_event` 的环境用
+`perf record -g` 或 `perf sched` 对照。
+
+本机 `ctest` 跑在工具沙箱里，会预加载 `sbox.so`：约 3% 的样本以及 `__fxstat64` /
+`syscall` 帧来自 shim。对外引用数字时请在沙箱外裸机重跑；本次裸机对照中 sbox 帧
+归零，`pthread_mutex_lock` 与等待占比与沙箱基本一致（wall 等待 16.8% → 20.8%，
+mutex 28.7% → 27.6%），说明主要热点不是 shim 造成的。
 
 ## 覆盖率
 
