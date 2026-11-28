@@ -85,6 +85,13 @@ private:
         stream_.flush(config_.err_handler, "flush before rotate");
         stream_.close();
 
+        // max_files == 0：没有备份可留，主动截断活动文件是独立语义。
+        if (config_.max_files == 0) {
+            stream_.reopen(config_.filename, true, config_.err_handler, "reopen after rotate");
+            current_size_ = 0;
+            return;
+        }
+
         for (std::size_t index = config_.max_files; index > 0; --index) {
             auto source = index == 1 ? std::filesystem::path(config_.filename)
                                      : detail::backup_path(config_.filename, index - 1);
@@ -110,8 +117,12 @@ private:
             }
         }
 
-        stream_.reopen(config_.filename, true, config_.err_handler, "reopen after rotate");
-        current_size_ = 0;
+        // 活动文件改名失败时它仍在原位。用截断模式重开会清空这段没能轮转的历史日志，
+        // 因此按它是否还在原位选择模式：还在就追加，已移走才从空文件写起。
+        auto active_exists = detail::path_exists(config_.filename);
+        stream_.reopen(config_.filename, !active_exists, config_.err_handler, "reopen after rotate");
+        current_size_ =
+            active_exists ? detail::file_size_or_zero(config_.filename) : std::size_t{0};
     }
 
     RotatingFileConfig config_;

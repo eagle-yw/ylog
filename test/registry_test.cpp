@@ -39,7 +39,7 @@ TEST(RegistryTest, DefaultSlotOwnsItsSinkSet) {
     auto& registry = ylog::Registry::instance();
 
     // 初始集合由 Registry 在创建期给定：恰好一个 StdoutSink（ADR-0011）。
-    EXPECT_EQ(ylog::default_logger().sinks().size(), 1u);
+    EXPECT_EQ(ylog::default_logger().sink_count(), 1u);
 
     // 保留名的集合不接受外部指定：给了 sink 就报错，而不是静默丢弃。
     EXPECT_THROW(registry.create(ylog::LoggerConfig{

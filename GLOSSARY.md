@@ -7,7 +7,7 @@ Ylog 是一个基于 C++26 模块构建的日志库。它把日志级别、消�
 **Level**：日志的严重性等级，如 trace、debug、info、warning、error、critical。
 _Avoid_: 严重度、日志等级
 
-**Message**：一次日志记录的内容与其来源位置的结合体，是格式化与输出之间的传递单位。
+**Message**：一次日志记录的内容与其来源位置的结合体，是格式化与输出之间的传递单位。内容与 logger 名都是借用视图，只在同步投递期间有效；异步投递由内部拥有型消息保证文本存活（ADR-0012）。
 _Avoid_: 日志条目、LogEntry、record
 
 **SourceLocation**：一条日志产生处的源文件、行号与函数信息。
@@ -58,10 +58,10 @@ _Avoid_: 背压策略、丢弃模式
 **ErrorHandler**：热路径失败的通知回调，形如 `std::function<void(std::string_view)>`；既是 `AsyncLogger` 的配置，也是各 Sink 配置结构体的 `err_handler`。入参是借用视图，只在调用期间有效。默认实现按 sink 各持一份约 1 秒的限频窗口。
 _Avoid_: 错误回调、日志回调
 
-**Flush 屏障**：`flush()` 的返回条件——它返回时，此前入队的消息都已写出、且每个 Sink 都已落盘。
+**Flush 屏障**：`flush()` 的处理屏障语义——它返回时，此前入队的消息都已交给 sink（排队期间被覆盖或丢弃的除外），且每个 Sink 的 `flush` 都已被调用；不保证 sink 写入成功，也不保证持久化。
 _Avoid_: 同步点、flush 完成
 
-**Flush 阈值**：`flush_on(Level)` 设定的级别，达到该级别的消息写出后由组件主动落盘，默认 `Off`（从不触发）；同步组件在调用线程 flush，异步组件交给工作线程，生产者不等落盘。
+**Flush 阈值**：`flush_on(Level)` 设定的级别，达到该级别的消息写出后由组件主动调用 sink 的 `flush`，默认 `Off`（从不触发）；同步组件在调用线程 flush，异步组件交给工作线程，生产者不等 flush 完成。
 _Avoid_: 自动 flush、flush 间隔
 
 **丢弃上报 / 覆盖上报**：非阻塞策略每丢掉一条消息就经 ErrorHandler 通知一次；组件不提供丢弃计数器。

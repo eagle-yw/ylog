@@ -28,7 +28,9 @@ namespace ylog {
 // 组件的排空发生在 drop() 返回之前——不存在「最后一个外部持有者析构才停机」的模型。
 //
 // 并发契约：创建/摘除/配置属配置期操作；flush_all() 先取快照再逐个 flush，避免持锁
-// 等待异步组件的屏障。
+// 等待异步组件的屏障。get()/get_async() 返回的是裸指针/引用，drop()/drop_all() 会在锁外
+// 立即析构条目，因此摘除时必须保证没有并发使用者（包括正在进行的 flush_all()）——
+// Registry 保护名称表，不保护借用对象的存活期。
 //
 // 默认 logger 的保留名：保留在创建之前就生效，槽位本身懒创建——首次 default_logger() /
 // create("default") 才构造，初始 Sink Set 恰好一个 StdoutSink（ADR-0011）；槽位常驻，不可
@@ -56,18 +58,21 @@ public:
             return default_logger();
         }
         std::lock_guard lock(mutex_);
-        auto it = entries_.find(config.name);
-        if (it == entries_.end()) {
-            it = entries_.try_emplace(config.name).first;
-        } else if (it->second.asynchronous) {
-            ylog_detail_errors::fail_config<std::invalid_argument>(
-                std::format("logger 名称已被异步组件占用: {}", config.name));
+        auto name = config.name;
+        if (auto it = entries_.find(name); it != entries_.end()) {
+            if (it->second.asynchronous) {
+                ylog_detail_errors::fail_config<std::invalid_argument>(
+                    std::format("logger 名称已被异步组件占用: {}", name));
+            }
+            if (it->second.synchronous) {
+                return *it->second.synchronous;
+            }
         }
-        auto& entry = it->second;
-        if (!entry.synchronous) {
-            entry.synchronous = std::make_unique<Logger>(std::move(config));
-        }
-        return *entry.synchronous;
+        // 先构造再插入：构造失败（如 formatter 分配）时不留下空槽位，与异步创建同一提交顺序。
+        auto created = std::make_unique<Logger>(std::move(config));
+        auto& reference = *created;
+        entries_.try_emplace(std::move(name)).first->second.synchronous = std::move(created);
+        return reference;
     }
 
     // 便利面：零 sink 的同步 logger（语义是丢弃）。要 sink 就显式给 LoggerConfig。

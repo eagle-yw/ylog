@@ -8,24 +8,54 @@ namespace ylog {
 
 // 源位置。默认构造即在调用点捕获位置，无需宏。
 // 用法：logger.info({}, "msg {}", value) —— {} 触发默认构造捕获。
-export struct SourceLocation {
-    std::string_view file;
-    std::uint32_t line;
-    std::string_view function;
-
+//
+// 字段是封装的：来源字符串可能指向调用方的临时存储，而 std::source_location 给出的
+// 是静态存储。修改来源只能经 set_file / set_function，它们会同时把来源标记为借用，
+// 避免「字段改了、所有权标记没改」导致异步路径漏掉复制。
+export class SourceLocation {
+public:
     SourceLocation(std::source_location loc = std::source_location::current())
-        : file(loc.file_name()),
-          line(loc.line()),
-          function(loc.function_name()) {}
+        : file_(loc.file_name()),
+          line_(loc.line()),
+          function_(loc.function_name()) {}
 
     // 显式指定位置：用于构造“无来源”的位置（line 为 0）或测试。
+    // 入参按借用处理——跨线程使用（AsyncLogger）时由队列复制，不能假定静态存储。
     SourceLocation(std::string_view file, std::uint32_t line, std::string_view function)
-        : file(file),
-          line(line),
-          function(function) {}
+        : file_(file),
+          line_(line),
+          function_(function),
+          transient_(true) {}
+
+    auto file() const -> std::string_view { return file_; }
+    auto line() const -> std::uint32_t { return line_; }
+    auto function() const -> std::string_view { return function_; }
+
+    // file / function 是否借用调用方的存储。std::source_location 给出的是静态存储，
+    // 生命周期与进程一致；显式构造或 set_* 后的来源只能活到 log() 返回，异步路径
+    // 据此把来源复制进队列，工作线程因此不会读到悬垂字符串。
+    auto transient() const -> bool { return transient_; }
+
+    // 修改来源字符串必须与「借用」标记一起更新，因此只暴露 setter。
+    auto set_file(std::string_view file) -> void {
+        file_ = file;
+        transient_ = true;
+    }
+    auto set_function(std::string_view function) -> void {
+        function_ = function;
+        transient_ = true;
+    }
+    // 行号不影响字符串所有权。
+    auto set_line(std::uint32_t line) -> void { line_ = line; }
 
     // 与 spdlog 的 source_loc::empty() 同义：无行号即视为无来源。
-    auto empty() const -> bool { return line == 0 || file.empty(); }
+    auto empty() const -> bool { return line_ == 0 || file_.empty(); }
+
+private:
+    std::string_view file_;
+    std::uint32_t line_{0};
+    std::string_view function_;
+    bool transient_{false};
 };
 
 // 编译期由反射生成的字段格式串元信息。
@@ -98,8 +128,13 @@ auto reflected(const T& object) -> Reflected<T> {
     return Reflected<T>{object};
 }
 
-// 日志消息：在构造时完成格式化，供 sink 消费。
-// timestamp 与 thread_id 在构造点捕获：异步 sink 报告的是生产者线程与产生时刻。
+// 日志消息：一次记录的元信息与已格式化文本的结合体，是格式化与输出之间的传递单位。
+//
+// 非拥有视图（ADR-0012）：logger_name 指向 logger 的常驻名字；formatted 的存储由
+// 调用方保证——同步路径是本次 write 期间的 payload 缓冲，异步路径是队列里的
+// OwnedMessage 文本。同步路径因此不必为文本分配，异步投递用 with_text() 接回视图。
+//
+// timestamp 与 thread_id 在构造点捕获：异步投递报告的是生产者线程与产生时刻。
 export class Message {
 public:
     Message(Level level,
@@ -114,6 +149,21 @@ public:
           timestamp_(timestamp),
           thread_id_(ylog_detail_os::thread_id()) {}
 
+    // 以同一份元信息（含时间戳与线程 id）和新的文本视图复制一条消息。
+    // 异步投递用它把拥有型文本临时接回 Message，不重新捕获线程 id。
+    auto with_text(std::string_view text) const -> Message {
+        auto result = *this;
+        result.formatted_ = text;
+        return result;
+    }
+
+    // 以同一份元信息和新的来源复制一条消息。异步投递用它把来源接到队列自有的副本上。
+    auto with_location(SourceLocation location) const -> Message {
+        auto result = *this;
+        result.location_ = location;
+        return result;
+    }
+
     auto level() const -> Level { return level_; }
     auto logger_name() const -> std::string_view { return logger_name_; }
     auto location() const -> const SourceLocation& { return location_; }
@@ -123,9 +173,9 @@ public:
 
 private:
     Level level_;
-    std::string logger_name_;
+    std::string_view logger_name_;
     SourceLocation location_;
-    std::string formatted_;
+    std::string_view formatted_;
     std::chrono::system_clock::time_point timestamp_;
     std::size_t thread_id_;
 };

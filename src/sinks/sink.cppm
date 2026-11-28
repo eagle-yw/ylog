@@ -99,7 +99,13 @@ public:
     explicit AnySink(T&& sink,
                      std::unique_ptr<Formatter> formatter = std::make_unique<PatternFormatter>())
         : model_(std::make_unique<Model<std::decay_t<T>>>(std::forward<T>(sink))),
-          formatter_(std::move(formatter)) {}
+          formatter_(std::move(formatter)) {
+        // 空 formatter 会让 write / pattern 空解引用；与 set_formatter 一样在入口拒绝。
+        if (!formatter_) {
+            ylog_detail_errors::fail_config<std::invalid_argument>(
+                "AnySink requires a non-null formatter");
+        }
+    }
 
     // 一处构造 + 一个模式：取代过去 append_sink(sink, pattern) 的写法。
     template <Sink T>
@@ -161,10 +167,10 @@ public:
         formatter_ = std::move(formatter);
     }
 
-    // 返回的视图在下一次 set_pattern / set_formatter 之前有效。
-    auto pattern() const -> std::string_view {
+    // 返回快照：字符串在锁内复制，调用方拿到的副本不会因并发的 set_pattern 失效。
+    auto pattern() const -> std::string {
         std::lock_guard lock(formatter_mutex_);
-        return formatter_->pattern();
+        return std::string(formatter_->pattern());
     }
 
     // 底层 sink 声明的颜色模式；没有声明该协议的 sink 视为永不着色。
@@ -220,14 +226,27 @@ public:
         : sinks_(std::move(sinks)),
           failing_(sinks_.size()) {}
 
-    // 结构不可变、元素可配置。
-    auto sinks() -> std::span<AnySink> { return sinks_; }
+    // 结构不可变、元素可配置。不交出可移动的 AnySink 视图：移动构造会把元素搬空，
+    // 让后续写入解引用空 model_。逐 sink 的配置只经下标接口。
+    auto size() const -> std::size_t { return sinks_.size(); }
+
+    // pattern 快照，可在任意线程查询。
+    auto pattern(std::size_t index) const -> std::string { return at(index).pattern(); }
 
     // 为所有 sink 设置 pattern（扇出）。
     auto set_pattern(std::string_view pattern) -> void {
         for (auto& sink : sinks_) {
             sink.set_pattern(pattern);
         }
+    }
+
+    // 单个 sink 的 pattern / formatter 配置。
+    auto set_pattern(std::size_t index, std::string_view pattern) -> void {
+        at(index).set_pattern(pattern);
+    }
+
+    auto set_formatter(std::size_t index, std::unique_ptr<Formatter> formatter) -> void {
+        at(index).set_formatter(std::move(formatter));
     }
 
     // formatter 归属 sink：每个 sink 拿独立 clone，改一个不影响另一个。
@@ -283,6 +302,23 @@ public:
     }
 
 private:
+    // 下标入口：越界是调用方违约，与其它配置错误一样在入口报告。
+    auto at(std::size_t index) -> AnySink& {
+        if (index >= sinks_.size()) {
+            ylog_detail_errors::fail_config<std::invalid_argument>(
+                std::format("sink 下标越界: {}（共 {} 个）", index, sinks_.size()));
+        }
+        return sinks_[index];
+    }
+
+    auto at(std::size_t index) const -> const AnySink& {
+        if (index >= sinks_.size()) {
+            ylog_detail_errors::fail_config<std::invalid_argument>(
+                std::format("sink 下标越界: {}（共 {} 个）", index, sinks_.size()));
+        }
+        return sinks_[index];
+    }
+
     std::vector<AnySink> sinks_;
     std::vector<ylog_detail_errors::failure_latch> failing_;  // 与 sinks_ 等长，逐 sink 的上报锁存
 };

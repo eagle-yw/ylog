@@ -6,7 +6,7 @@
 
 - `Logger` 与 `AsyncLogger` 的构造器都不再选择目的地。sink 集合经 `LoggerConfig` / `AsyncLoggerConfig` 的 `sinks` 字段在创建期一次给定，用 `make_sinks(AnySink{...})` 拼装；`AnySink` 增加 `(sink, pattern)` 便捷构造，补回 `append_sink(sink, pattern)` 曾提供的杠杆。
 - 删除 `append_sink` 的两个重载，以及 `configurable_` / `ensure_configurable()` / `seal_configuration()`。`SinkSet` 只保留以 `std::vector<AnySink>` 为入参的构造器，构造后只增删之外的一切照旧（逐 sink 的 `set_pattern` / `set_formatter`、扇出写、flush）。
-- 「结构不可变」由类型保证：`AnySink` 删掉移动赋值，因此 `sinks()` 交出的 span 只能配置元素，不能替换或增删；`SinkSet` 不再有 `append`。
+- 「结构不可变」由类型保证：`AnySink` 删掉移动赋值，因此 `sinks()` 交出的 span 只能配置元素，不能替换或增删；`SinkSet` 不再有 `append`。（后续 span 也移除了，见文末追加。）
 - 零 sink 是合法状态，语义是丢弃（与 `NullSink` 同义）。`Logger(LoggerConfig{.name = "x"})` 因此是一个安静的 logger，而不是编译错误。
 - 「默认 logger 写 stdout」这条策略归 `Registry::default_logger()`：它是 default 槽位的**唯一**创建路径，初始集合就是 `make_sinks(AnySink{StdoutSink{}, default_pattern})`；`create("default")` 转调它，并对带非空 `sinks` 的配置报错。`ylog:logging` 的 `default_logger()` 只缓存这个引用。
 
@@ -33,3 +33,16 @@
 - `make_sinks` 的存在理由是 `AnySink` 不可拷贝，`std::vector<AnySink>` 无法用花括号初始化式构造；它只接 `AnySink`，不接受裸 sink，以免出现第二条构造路径。
 - ADR-0008 的「配置期检查放在基座里」一条随之作废；ADR-0003 中「首个入队或 `stop()` 之后 `append_sink` / `set_pattern` 触发断言」的表述只剩 `set_pattern` 一侧，而且它现在是安全的（逐 sink 加 formatter 锁）。
 - 基准失去「换个 sink 再测全局 logger」的能力：`bench_latency` 的 `null_sink_st (global logger)` 场景删除，只保留 `disabled-at-runtime (global logger)`。
+
+## 追加：移除 `sinks()` 的可变 span
+
+`AnySink` 删除移动赋值挡不住移动构造：调用方仍可 `AnySink moved = std::move(logger.sinks()[0]);`，把已安装元素搬空，下一次写入或 flush 再解引用空 `model_`。`pattern()` 返回的 `string_view` 也无法在锁外安全跨线程使用。
+
+因此不再交出元素视图，改为逐 sink 的下标接口：
+
+- `sink_count()`、`sink_pattern(i)`（返回 `std::string` 快照）、`set_sink_pattern(i, pattern)`、`set_sink_formatter(i, std::unique_ptr<Formatter>)`；
+- 越界视为配置期违约，走 `fail_config`；
+- 整组操作的 `set_pattern(pattern)` / `set_formatter(prototype)` 保留，行为不变。
+
+`AnySink` 的移动构造仍保留——`std::vector` 扩容与 `make_sinks` 依赖它；不可达性现在由「没有公开视图能拿到元素引用」保证，而不是靠删除移动赋值。
+

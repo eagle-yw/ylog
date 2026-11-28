@@ -51,6 +51,19 @@ export auto process_id() -> std::uint32_t {
 #endif
 }
 
+// 本地时间转换（秒 → std::tm）。std::localtime 返回静态缓冲区，标准不保证线程安全。
+// 时间格式化（formatter）与按日 sink 都要用它，锁因此必须只有一份——两处各自
+// 持一把锁等于没有互斥，仍会并发读写同一个静态结果。
+export auto localtime(std::time_t seconds) -> std::tm {
+    static std::mutex mutex;
+    auto lock = std::lock_guard(mutex);
+    auto result = std::tm{};
+    if (auto* value = std::localtime(&seconds); value != nullptr) {
+        result = *value;
+    }
+    return result;
+}
+
 // UTC 偏移（分钟），%z 使用。
 // 不用 C++20 tzdb：MSVC 未实现，且依赖运行时 tzdata、取不到时会抛异常；
 // 这里与 spdlog 同为 POSIX 的 tm_gmtoff（Windows 用 mktime/_mkgmtime 差值）。

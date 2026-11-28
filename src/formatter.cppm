@@ -23,17 +23,6 @@ concept PatternFlag =
 
 namespace detail {
 
-// std::localtime 使用静态缓冲区，需要全局加锁。
-inline auto localtime_threadsafe(std::time_t seconds) -> std::tm {
-    static std::mutex time_mutex;
-    std::lock_guard lock(time_mutex);
-    std::tm result{};
-    if (auto* value = std::localtime(&seconds); value != nullptr) {
-        result = *value;
-    }
-    return result;
-}
-
 // 整数直接写成数字字符。std::to_string 每调用一次分配一份字符串，而一条带时间的
 // pattern 要为 %m/%d/%H/%S… 各调用一次，分配成本占了字段耗时的大头（基准里
 // %m 从 4ns 量级掉到几十 ns 就是这个原因，对比 spdlog 的 append_int）。
@@ -517,9 +506,9 @@ private:
         if (source_empty(msg)) {
             return;
         }
-        dest.append(msg.location().file);
+        dest.append(msg.location().file());
         dest.push_back(':');
-        append_int(dest, msg.location().line);
+        append_int(dest, msg.location().line());
     }
 };
 
@@ -534,7 +523,7 @@ private:
         if (source_empty(msg)) {
             return;
         }
-        dest.append(msg.location().file);
+        dest.append(msg.location().file());
     }
 };
 
@@ -549,7 +538,7 @@ private:
         if (source_empty(msg)) {
             return;
         }
-        dest.append(basename(msg.location().file));
+        dest.append(basename(msg.location().file()));
     }
 };
 
@@ -564,7 +553,7 @@ private:
         if (source_empty(msg)) {
             return;
         }
-        append_int(dest, msg.location().line);
+        append_int(dest, msg.location().line());
     }
 };
 
@@ -579,7 +568,7 @@ private:
         if (source_empty(msg)) {
             return;
         }
-        dest.append(msg.location().function);
+        dest.append(msg.location().function());
     }
 };
 
@@ -677,9 +666,9 @@ private:
 
         if (!source_empty(msg)) {
             dest.push_back('[');
-            dest.append(basename(msg.location().file));
+            dest.append(basename(msg.location().file()));
             dest.push_back(':');
-            append_int(dest, msg.location().line);
+            append_int(dest, msg.location().line());
             dest.append("] ");
         }
         dest.append(msg.formatted());
@@ -1013,7 +1002,7 @@ public:
             auto secs = std::chrono::duration_cast<std::chrono::seconds>(
                 message.timestamp().time_since_epoch());
             if (!last_log_secs_ || secs != *last_log_secs_) {
-                cached_tm_ = detail::localtime_threadsafe(
+                cached_tm_ = ylog_detail_os::localtime(
                     std::chrono::system_clock::to_time_t(message.timestamp()));
                 last_log_secs_ = secs;
             }

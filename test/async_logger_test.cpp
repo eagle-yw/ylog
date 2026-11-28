@@ -59,8 +59,8 @@ TEST(AsyncLoggerTest, SinksAreFixedAtConstruction) {
     auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
         .name = "async-sinks", .sinks = ylog::make_sinks(ylog::AnySink{view, "%v"})});
 
-    EXPECT_EQ(logger.sinks().size(), 1);
-    EXPECT_EQ(logger.sinks().front().pattern(), "%v");
+    EXPECT_EQ(logger.sink_count(), 1u);
+    EXPECT_EQ(logger.sink_pattern(0), "%v");
 }
 
 TEST(AsyncLoggerTest, SinksConfigureIndividually) {
@@ -84,7 +84,7 @@ TEST(AsyncLoggerTest, SinksConfigureIndividually) {
     EXPECT_EQ(second_sink.snapshot().back(), "Info|shared\n");
 
     // 逐 sink 配置：sinks() 交出的元素仍可改，改一个不影响另一个。
-    logger.sinks()[0].set_pattern("%v");
+    logger.set_sink_pattern(0, "%v");
     logger.info({}, "own");
     ASSERT_TRUE(wait_until([&first] {
         std::lock_guard lock(first->mutex);
@@ -619,6 +619,35 @@ TEST(AsyncLoggerTest, StopDrainsQueueAndEveryLaterLogIsReported) {
     EXPECT_EQ(view.snapshot().size(), 100u);
 }
 
+// 显式来源借用调用方的字符串：生产者先销毁它们，工作线程仍必须拿到副本。
+TEST(AsyncLoggerTest, TransientSourceLocationIsCopiedForTheWorker) {
+    auto state = std::make_shared<AsyncRecordingSink::State>();
+    auto entered = std::counting_semaphore<64>{0};
+    auto release = std::counting_semaphore<64>{0};
+
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "async-source",
+        .sinks = ylog::make_sinks(
+            ylog::AnySink{GatedRecordingSink{state, &entered, &release}, "%v|%s|%!"})});
+
+    logger.info({}, "a");
+    ASSERT_TRUE(entered.try_acquire_for(std::chrono::milliseconds(1000)))
+        << "worker 没有进入 write";
+
+    {
+        auto file = std::string("dynamic_source.cpp");
+        auto function = std::string("dynamic_function");
+        logger.info(ylog::SourceLocation{file, 42, function}, "b");
+    }  // 来源字符串在这里销毁，worker 尚未处理这条消息
+
+    release.release(2);
+    logger.flush();
+
+    auto lines = AsyncRecordingSink{state}.snapshot();
+    ASSERT_EQ(lines.size(), 2u);
+    EXPECT_EQ(lines[1], "b|dynamic_source.cpp|dynamic_function\n");
+}
+
 TEST(AsyncLoggerTest, FlushIsABarrierForEveryCallerUnderConcurrency) {
     auto state = std::make_shared<AsyncRecordingSink::State>();
     auto view = AsyncRecordingSink{state};
@@ -922,4 +951,177 @@ TEST(AsyncLoggerTest, DefaultHandlerIsRateLimited) {
     EXPECT_EQ(std::count(text.begin(), text.end(), '\n'), 1) << "默认 handler 没有限频，输出：\n"
                                                              << text;
     EXPECT_NE(text.find("同一秒内的重复上报"), std::string::npos);
+}
+
+// 默认构造后修改来源：setter 必须同步把来源标记为借用，worker 才会复制。
+TEST(AsyncLoggerTest, MutatedSourceLocationIsCopiedForTheWorker) {
+    auto state = std::make_shared<AsyncRecordingSink::State>();
+    auto entered = std::counting_semaphore<64>{0};
+    auto release = std::counting_semaphore<64>{0};
+
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "async-mutated-source",
+        .sinks = ylog::make_sinks(
+            ylog::AnySink{GatedRecordingSink{state, &entered, &release}, "%v|%s|%!"})});
+
+    logger.info({}, "a");
+    ASSERT_TRUE(entered.try_acquire_for(std::chrono::milliseconds(1000)))
+        << "worker 没有进入 write";
+
+    auto location = ylog::SourceLocation{};  // 先是静态来源
+    {
+        auto file = std::string("mutated_source.cpp");
+        auto function = std::string("mutated_function");
+        location.set_file(file);
+        location.set_function(function);
+        logger.info(location, "b");
+    }  // 来源字符串在这里销毁，worker 尚未处理这条消息
+
+    release.release(2);
+    logger.flush();
+
+    auto lines = AsyncRecordingSink{state}.snapshot();
+    ASSERT_EQ(lines.size(), 2u);
+    EXPECT_EQ(lines[1], "b|mutated_source.cpp|mutated_function\n");
+}
+
+namespace {
+
+// 记录 write / flush 的先后顺序，并能在 "a" / "c" 两行卡住 worker。
+struct OrderedGatedSink {
+    struct State {
+        std::mutex mutex;
+        std::vector<std::string> events;
+        std::counting_semaphore<64> entered_a{0};
+        std::counting_semaphore<64> release_a{0};
+        std::counting_semaphore<64> entered_c{0};
+        std::counting_semaphore<64> release_c{0};
+        bool block_c{false};  // 只有需要确认「c 尚未写完」的用例才打开
+    };
+
+    std::shared_ptr<State> state;
+
+    auto write(std::string_view line) -> void {
+        {
+            std::lock_guard lock(state->mutex);
+            state->events.emplace_back(std::format("write:{}", line));
+        }
+        if (line == "a\n") {
+            state->entered_a.release();
+            state->release_a.acquire();
+        } else if (line == "c\n" && state->block_c) {
+            state->entered_c.release();
+            state->release_c.acquire();
+        }
+    }
+
+    auto flush() -> void {
+        std::lock_guard lock(state->mutex);
+        state->events.emplace_back("flush");
+    }
+
+    auto snapshot() -> std::vector<std::string> {
+        std::lock_guard lock(state->mutex);
+        return state->events;
+    }
+};
+
+}  // namespace
+
+// flush_on 的目标一旦登记就冻结：后续达标入队只能合并到下一轮，不能把它推高。
+// 否则 worker 每次检查都发现目标又远了，自动刷写会被无限延期。
+TEST(AsyncLoggerTest, FlushOnTargetIsFrozenWhileNewMessagesArrive) {
+    auto state = std::make_shared<OrderedGatedSink::State>();
+    auto sink = OrderedGatedSink{state};
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "frozen-flush-on",
+        .queue_capacity = 8,
+        .sinks = ylog::make_sinks(ylog::AnySink{sink, "%v"})});
+
+    logger.info({}, "a");  // flush_level 默认 Off：a 不产生目标
+    // 让 worker 卡在 a 的 write 上，保证 b、c 在目标决策之前都已入队。
+    EXPECT_TRUE(state->entered_a.try_acquire_for(std::chrono::milliseconds(1000)));
+
+    logger.flush_on(ylog::Level::Info);
+    logger.info({}, "b");  // 目标冻结在 2
+    logger.info({}, "c");  // 只合并到下一轮（3），不能推高当前目标
+
+    state->release_a.release();  // 失败路径也先放行闸门，避免 join 挂住
+    logger.flush();
+    logger.stop();
+
+    auto events = sink.snapshot();
+    auto flushed = std::find(events.begin(), events.end(), std::string("flush"));
+    auto wrote_c = std::find(events.begin(), events.end(), std::string("write:c\n"));
+    ASSERT_NE(flushed, events.end());
+    ASSERT_NE(wrote_c, events.end());
+    EXPECT_LT(flushed, wrote_c) << "flush_on 目标被后续入队推高，自动刷写被推迟到 c 之后";
+}
+
+// 早期显式 flush() 的独立保证：目标 2 结清后立即返回，即使目标 3 的消息仍卡在 sink 里。
+// 先用 pending_flush_requests() 确认第一个请求已登记，再入队会卡住的 c 并登记第二个请求，
+// 不依赖 sleep 猜线程调度。
+TEST(AsyncLoggerTest, EarlyExplicitFlushReturnsBeforeLaterBlockedWrite) {
+    auto state = std::make_shared<OrderedGatedSink::State>();
+    state->block_c = true;
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "early-explicit-flush",
+        .queue_capacity = 8,
+        .sinks = ylog::make_sinks(ylog::AnySink{OrderedGatedSink{state}, "%v"})});
+
+    logger.info({}, "a");  // seq 0，worker 会停在它的 write 上
+    auto a_entered = state->entered_a.try_acquire_for(std::chrono::milliseconds(1000));
+    logger.info({}, "b");  // seq 1；此时 next_sequence_ == 2
+
+    auto early_done = std::counting_semaphore<64>{0};
+    auto early = std::jthread([&logger, &early_done] {
+        logger.flush();  // 目标 2
+        early_done.release();
+    });
+
+    // 确认第一个请求已登记，再投递后续消息。
+    auto registered = false;
+    for (auto spin = 0; spin < 1000 && !registered; ++spin) {
+        registered = logger.pending_flush_requests() >= 1;
+        if (!registered) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    logger.info({}, "c");  // seq 2，worker 写入 c 时会卡住
+    auto late_done = std::counting_semaphore<64>{0};
+    auto late = std::jthread([&logger, &late_done] {
+        logger.flush();  // 目标 3
+        late_done.release();
+    });
+
+    // 放行 a 之前确认两个请求同时待结算。否则 worker 可能先结清目标 2、late 才登记
+    // 目标 3——只保留最大目标的旧实现也能通过，测试就失去判别力。
+    auto both_pending = false;
+    for (auto spin = 0; spin < 1000 && !both_pending; ++spin) {
+        both_pending = logger.pending_flush_requests() == 2;
+        if (!both_pending) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    state->release_a.release();
+
+    // 先等 c 进入被闸门卡住的 write，再检查两个请求的返回情况。
+    auto c_blocked = state->entered_c.try_acquire_for(std::chrono::milliseconds(1000));
+    auto early_returned = early_done.try_acquire_for(std::chrono::milliseconds(1000));
+    auto late_returned_while_blocked = late_done.try_acquire_for(std::chrono::milliseconds(0));
+
+    // 失败路径也先放行闸门，再 join；断言放在 join 之后，避免早退挂住线程。
+    state->release_c.release();
+    early.join();
+    late.join();
+    logger.stop();
+
+    EXPECT_TRUE(a_entered) << "worker 没有进入 a 的 write";
+    EXPECT_TRUE(registered) << "早期 flush 请求没有登记";
+    EXPECT_TRUE(both_pending) << "两个 flush 目标没有同时待结算，用例不具备判别力";
+    EXPECT_TRUE(c_blocked) << "worker 没有在 c 的 write 上停住";
+    EXPECT_TRUE(early_returned) << "早期 flush() 没有在目标 2 结清后返回";
+    EXPECT_FALSE(late_returned_while_blocked) << "目标 3 在 c 写入完成前就返回了";
 }

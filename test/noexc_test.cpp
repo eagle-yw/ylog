@@ -127,7 +127,7 @@ auto logger_public_surface_behaves() -> void {
     });
     check(!logger.should_log(ylog::Level::Debug), "should_log rejects below the level");
     check(logger.should_log(ylog::Level::Info), "should_log accepts at the level");
-    check(logger.sinks().size() == 3, "sinks() sees exactly the configured sinks");
+    check(logger.sink_count() == 3, "sink_count() sees exactly the configured sinks");
 
     logger.set_formatter(std::make_unique<ylog::PatternFormatter>("%l|%v"));
     logger.info({}, "hello");
@@ -227,9 +227,10 @@ struct ReportCounter {
     auto load() const -> int { return count->load(std::memory_order_relaxed); }
 };
 
-// 并发冒烟：4 个生产者 × 50 条，队列容量 16 刻意小于产量，
-// 让两种非阻塞策略必须丢弃。口径是「投递数 + 丢弃/覆盖数 == 生产数」，
+// 并发冒烟：4 个生产者 × 50 条，队列容量 16。口径是「投递数 + 丢弃/覆盖数 == 生产数」，
 // 外加同一生产者内序号严格递增（单工作线程取出即队列顺序）。
+// 注意：总产量大于容量不代表队列一定填满——worker 及时取走时零丢弃是合法结果，
+// 所以这里不断言 dropped > 0；确定性溢出由 deterministic_overflow 用阻塞 sink 覆盖。
 auto smoke_concurrent_producers(ylog::OverflowPolicy policy, std::string_view label) -> void {
     constexpr auto producer_count = 4;
     constexpr auto per_producer = 50;
@@ -270,8 +271,6 @@ auto smoke_concurrent_producers(ylog::OverflowPolicy policy, std::string_view la
     if (policy == ylog::OverflowPolicy::Block) {
         check(lines.size() == static_cast<std::size_t>(total), "Block: 一条不丢");
         check(dropped == 0, "Block: 不应有任何溢出上报");
-    } else {
-        check(dropped > 0, std::format("{}: 小容量确实制造了丢弃", label));
     }
 
     auto last_sequence = std::array<int, producer_count>{};
@@ -286,6 +285,51 @@ auto smoke_concurrent_producers(ylog::OverflowPolicy policy, std::string_view la
         last_sequence[static_cast<std::size_t>(producer)] = sequence;
     }
     check(ordered, std::format("{}: 同一生产者内按 FIFO 落盘", label));
+}
+
+// 第一个 write 卡住 worker，之后的入队不可能被及时取走：容量 2 再加 3 条，
+// 两种非阻塞策略都必然丢弃。不依赖产出速度与调度。
+struct GatedCountingSink {
+    std::shared_ptr<std::atomic<bool>> entered = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::binary_semaphore> release = std::make_shared<std::binary_semaphore>(0);
+    std::shared_ptr<std::atomic<int>> lines = std::make_shared<std::atomic<int>>(0);
+
+    auto write(std::string_view) -> void {
+        lines->fetch_add(1, std::memory_order_relaxed);
+        if (!entered->exchange(true, std::memory_order_acq_rel)) {
+            release->acquire();
+        }
+    }
+    auto flush() -> void {}
+};
+
+auto deterministic_overflow(ylog::OverflowPolicy policy, std::string_view label) -> void {
+    auto gate = GatedCountingSink{};
+    auto reports = ReportCounter{};
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = std::string(label),
+        .queue_capacity = 2,
+        .overflow_policy = policy,
+        .err_handler = reports.handler(),
+        .sinks = ylog::make_sinks(ylog::AnySink{gate, "%v"}),
+    });
+
+    logger.info({}, "0");  // worker 取走这一条并卡在 write
+    for (auto spin = 0; spin < 1000 && !gate.entered->load(std::memory_order_acquire); ++spin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(gate.entered->load(std::memory_order_acquire), "worker 进入被闸门卡住的 write");
+
+    for (int index = 1; index <= 5; ++index) {
+        logger.info({}, "{}", index);
+    }
+    auto dropped = reports.load();
+    check(dropped > 0, std::format("{}: 阻塞 worker 时小容量必然溢出", label));
+
+    gate.release->release();
+    logger.flush();
+    check(gate.lines->load(std::memory_order_relaxed) + dropped == 6,
+          std::format("{}: 投递数 + 丢弃数 == 生产数", label));
 }
 
 // 无异常构建下 sink 不抛，写失败只能经 sink 自己的 err_handler 上报；
@@ -406,6 +450,8 @@ auto main() -> int {
     smoke_concurrent_producers(ylog::OverflowPolicy::Block, "block");
     smoke_concurrent_producers(ylog::OverflowPolicy::OverrunOldest, "overrun_oldest");
     smoke_concurrent_producers(ylog::OverflowPolicy::DiscardNew, "discard_new");
+    deterministic_overflow(ylog::OverflowPolicy::OverrunOldest, "overrun_oldest_blocked");
+    deterministic_overflow(ylog::OverflowPolicy::DiscardNew, "discard_new_blocked");
     async_survives_sink_write_failure();
 
     reports_hot_path_failure();

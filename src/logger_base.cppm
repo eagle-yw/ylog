@@ -28,8 +28,20 @@ public:
         return msg_level >= level_.load(std::memory_order_relaxed);
     }
 
-    // sink 集合视图：结构在创建期定型、元素可配置（逐 sink 的 set_pattern / set_formatter）。
-    auto sinks() -> std::span<AnySink> { return sinks_.sinks(); }
+    // 逐 sink 的配置与查询接口。不交出可移动的 AnySink 视图：元素被移走后原槽位
+    // 会在下一次写入解引用空 model_。pattern 查询返回快照，可跨线程使用。
+    auto sink_count() const -> std::size_t { return sinks_.size(); }
+    auto sink_pattern(std::size_t index) const -> std::string { return sinks_.pattern(index); }
+    auto set_sink_pattern(std::size_t index, std::string_view pattern) -> void {
+        sinks_.set_pattern(index, pattern);
+    }
+    auto set_sink_formatter(std::size_t index, std::unique_ptr<Formatter> formatter) -> void {
+        if (!formatter) {
+            ylog_detail_errors::fail_config<std::invalid_argument>(
+                "set_sink_formatter 需要一个非空的 formatter");
+        }
+        sinks_.set_formatter(index, std::move(formatter));
+    }
 
     // flush 阈值：达到该级别的消息写出后主动 flush sink，默认 Off 表示从不触发。
     // 与 set_level 同属运行期可改的原子配置，热路径只做一次 relaxed 读。

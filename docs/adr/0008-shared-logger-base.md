@@ -29,6 +29,6 @@
 
 ## 追加：公共面与配置期检查随 ADR-0011 收缩
 
-ADR-0011 之后，公共面里的两个 `append_sink` 被删除，换成 `LoggerConfig` / `AsyncLoggerConfig` 的 `sinks` 字段；sink 集合在创建期定型，基座不再需要 `configurable_` / `ensure_configurable()` / `seal_configuration()`，上文「配置期检查也放在基座里」一条作废。`sinks()` 仍然交出 `std::span<AnySink>`，但 `AnySink` 已删掉移动赋值，所以这个视图只能配置元素，不能替换或增删。
+ADR-0011 之后，公共面里的两个 `append_sink` 被删除，换成 `LoggerConfig` / `AsyncLoggerConfig` 的 `sinks` 字段；sink 集合在创建期定型，基座不再需要 `configurable_` / `ensure_configurable()` / `seal_configuration()`，上文「配置期检查也放在基座里」一条作废。`sinks()` 当时仍交出 `std::span<AnySink>`，但 `AnySink` 已删掉移动赋值，所以这个视图只能配置元素，不能替换或增删；该 span 后续已被逐 sink 下标接口取代（见 ADR-0011 追加）。
 
 同一次改动还去掉了 `:logger.base` 对 `:sink.stdout` 的依赖（基座构造器不再装默认 stdout sink）：本 ADR 让基座独占实现分区的动机，从此不再被基座自身的反向依赖抵消。

@@ -25,5 +25,5 @@ void demo_runtime() {
     std::println("flush 阈值 = {}", ylog::level_name(logger.flush_level()));
 
     // sinks() 给出结构不可变的视图：集合在构造期定型，元素仍可各自配置。
-    std::println("sink 数 = {}", logger.sinks().size());
+    std::println("sink 数 = {}", logger.sink_count());
 }

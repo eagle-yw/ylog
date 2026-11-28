@@ -103,7 +103,7 @@ TEST(LoggerTest, ConfiguredSinkReceivesLines) {
 TEST(LoggerTest, ZeroSinksDiscardsMessages) {
     // 零 sink 是合法状态：没有目的地，flush 也不因此失败。
     auto logger = ylog::Logger(ylog::LoggerConfig{.name = "no-sinks"});
-    EXPECT_TRUE(logger.sinks().empty());
+    EXPECT_EQ(logger.sink_count(), 0u);
 
     EXPECT_NO_THROW(logger.info({}, "dropped"));
     EXPECT_NO_THROW(logger.flush());
@@ -135,11 +135,11 @@ TEST(LoggerTest, SinksAreFixedAtConstruction) {
     });
     logger.set_level(ylog::Level::Info);
 
-    EXPECT_EQ(logger.sinks().size(), 2);
+    EXPECT_EQ(logger.sink_count(), 2u);
 
     // 元素可配置：单个 sink 的 pattern 只影响自己。
-    logger.sinks()[0].set_pattern("%l: %v");
-    logger.sinks()[1].set_pattern("[%v]");
+    logger.set_sink_pattern(0, "%l: %v");
+    logger.set_sink_pattern(1, "[%v]");
 
     logger.info({}, "hello");
     logger.flush();
@@ -164,7 +164,7 @@ TEST(LoggerTest, SetFormatterFansOutToEverySink) {
     EXPECT_EQ(second, "Info|hello\n");
 
     // formatter 归属 sink：扇出的是各自的 clone，改一个不影响另一个。
-    logger.sinks()[0].set_pattern("%v");
+    logger.set_sink_pattern(0, "%v");
     logger.info({}, "again");
     EXPECT_EQ(first, "Info|hello\nagain\n");
     EXPECT_EQ(second, "Info|hello\nInfo|again\n");
@@ -246,4 +246,87 @@ TEST(LoggerTest, FileSink) {
     EXPECT_EQ(read_all(path), "debug line\ninfo line\nerror line\n");
 
     std::filesystem::remove_all(directory);
+}
+
+// 同步路径把文本写进线程局部缓冲：超过当前容量时按需增长并重写，不能截断。
+TEST(LoggerTest, LongMessageGrowsTheSharedPayloadBufferWithoutTruncation) {
+    auto out = std::string{};
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "long-message",
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, "%v"}),
+    });
+
+    auto first = std::string(64, 'a');
+    auto second = std::string(4096, 'b');
+
+    logger.info({}, "{}", first);
+    logger.info({}, "{}", second);
+
+    EXPECT_EQ(out, first + "\n" + second + "\n");
+}
+
+namespace {
+
+// 让自定义 flag 在格式化时抛异常，验证同步热路径的异常语义。
+struct ThrowingFlag {
+    auto format(const ylog::Message&, const std::tm&, std::string&) -> void {
+        throw std::runtime_error("formatter boom");
+    }
+};
+
+}  // namespace
+
+// 用户 formatter 可以抛异常；异常必须照常传给调用方，且不能把线程局部 payload
+// 留在半写状态（下一次日志仍要正常）。
+TEST(LoggerTest, ThrowingFormatterPropagatesAndLeavesBufferReusable) {
+    auto out = std::string{};
+    auto formatter = std::make_unique<ylog::PatternFormatter>("%Q");
+    formatter->add_flag('Q', ThrowingFlag{});
+
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "throwing",
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, std::move(formatter)}),
+    });
+
+    EXPECT_THROW(logger.info({}, "boom"), std::runtime_error);
+
+    logger.set_sink_formatter(0, std::make_unique<ylog::PatternFormatter>("%v"));
+    logger.info({}, "after");
+    EXPECT_EQ(out, "after\n");
+}
+
+namespace {
+
+// 正文参数的自定义 formatter：先写出部分内容再抛，覆盖 Logger::log 的参数格式化路径。
+struct ExplodingValue {};
+
+}  // namespace
+
+template <>
+struct std::formatter<ExplodingValue> {
+    template <typename ParseContext>
+    constexpr auto parse(ParseContext& context) {
+        return context.begin();
+    }
+
+    template <typename FormatContext>
+    auto format(const ExplodingValue&, FormatContext& context) const
+        -> typename FormatContext::iterator {
+        (void)std::format_to(context.out(), "partial");
+        throw std::runtime_error("argument formatter boom");
+    }
+};
+
+// 参数 formatter 在写出部分正文后抛异常：异常照常外传，且半写状态不能污染下一条日志。
+TEST(LoggerTest, ArgumentFormatterThrowsAfterPartialOutputAndNextLogWorks) {
+    auto out = std::string{};
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "argument-throw",
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, "%v"}),
+    });
+
+    EXPECT_THROW(logger.info({}, "{}", ExplodingValue{}), std::runtime_error);
+
+    logger.info({}, "after");
+    EXPECT_EQ(out, "after\n");
 }

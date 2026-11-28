@@ -22,7 +22,7 @@ TEST(RegistryFreshTest, ReservedNameHoldsBeforeLazyCreation) {
 
     // 随后懒创建按 ADR-0011 定型：恰好一个 StdoutSink，且与 default_logger() 同一实例。
     EXPECT_EQ(&registry.create("default"), &ylog::default_logger());
-    EXPECT_EQ(ylog::default_logger().sinks().size(), 1u);
+    EXPECT_EQ(ylog::default_logger().sink_count(), 1u);
 
     // 常驻：不可摘除。
     EXPECT_FALSE(registry.drop("default"));

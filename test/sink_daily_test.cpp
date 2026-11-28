@@ -164,6 +164,44 @@ TEST(DailyFileSinkTest, ReportsHotPathFailureToHandler) {
     std::filesystem::remove_all(directory);
 }
 
+TEST(DailyFileSinkTest, ReopenFailureKeepsStateAndRetriesNextWrite) {
+    auto directory = temp_test_path("daily-reopen-failure");
+    std::filesystem::create_directories(directory);
+    auto now = std::make_shared<std::chrono::system_clock::time_point>(
+        local_time_point(2026, 11, 18, 10, 0, 0));
+
+    std::vector<std::string> reported;
+    auto config = ylog::DailyFileConfig{};
+    config.filename = (directory / "app.log").string();
+    config.clock = [now] { return *now; };
+    config.err_handler = [&reported](std::string_view message) {
+        reported.emplace_back(message);
+    };
+
+    auto sink = ylog::DailyFileSink(config);
+    sink.write("day1\n");
+    sink.flush();
+
+    // 用同名目录占住第二天的路径，让轮转时的重开失败。
+    auto blocked = directory / "app_2026-11-19.log";
+    std::filesystem::create_directories(blocked);
+    *now = local_time_point(2026, 11, 19, 10, 0, 0);
+    sink.write("day2\n");
+    auto rotation_failed = std::any_of(reported.begin(), reported.end(), [](const std::string& m) {
+        return m.find("open after rotate") != std::string::npos;
+    });
+    EXPECT_TRUE(rotation_failed) << (reported.empty() ? "(无上报)" : reported.front());
+
+    // 障碍消失后同一天的下一次写入必须重试成功，而不是等到再下一个午夜。
+    std::filesystem::remove_all(blocked);
+    sink.write("day2-retry\n");
+    sink.flush();
+
+    EXPECT_EQ(read_all(directory / "app_2026-11-18.log"), "day1\n");
+    EXPECT_EQ(read_all(blocked), "day2-retry\n");
+    std::filesystem::remove_all(directory);
+}
+
 TEST(DailyFileSinkTest, RetainsOnlyRecentCurrentRunFiles) {
     auto directory = temp_test_path("daily-retention");
     std::filesystem::create_directories(directory);

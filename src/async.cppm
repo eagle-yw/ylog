@@ -45,8 +45,9 @@ export struct AsyncLoggerConfig {
 //
 // sink 集合在构造期定型，worker 启动后不存在「被追加」的可能，因此不需要封板断言；
 // set_pattern 逐 sink 加 formatter 锁，可与 worker 的遍历并存。
-// err_handler 在 worker 线程（sink 失败）与调用线程（丢弃/停止）上同步调用：worker 上
-// 的 handler 不得重入本组件的 log()/flush()/stop()，否则等的是自己。见 ADR-0003。
+// err_handler 在 worker 线程（sink 失败）与调用线程（丢弃/停止）上同步调用，多个生产者
+// 也可能同时触发同一 handler，因此实现必须自身线程安全。worker 上的 handler 不得重入
+// 本组件的 log()/flush()/stop()，否则等的是自己。见 ADR-0003。
 export class AsyncLogger : public detail::LoggerBase<AsyncLogger> {
 public:
     explicit AsyncLogger(AsyncLoggerConfig config)
@@ -81,7 +82,14 @@ public:
     auto queue_capacity() const -> std::size_t { return queue_.capacity(); }
     auto overflow_policy() const -> OverflowPolicy { return public_policy(queue_.policy()); }
 
-    // 屏障：返回时先前入队的消息都已 write，且所有 sink 已 flush。
+    // 测试/诊断接缝：已登记、尚未结算的显式 flush() 请求数。用来确定性地观察
+    // 「请求已登记」，不属于稳定接口，生产代码不应依赖。
+    auto pending_flush_requests() const -> std::size_t { return queue_.pending_requests(); }
+
+    // 处理屏障：返回时工作线程已把本次调用前入队的消息交给 sink（排队期间被
+    // OverrunOldest 覆盖或 DiscardNew 丢弃的除外），并对各 sink 调用过 flush。
+    // 它不是送达或持久化确认：sink 写入失败只上报，普通文件流的 flush 也不做 fsync；
+    // stop() 排空消息后不会隐式 flush。
     //
     // 用「序号 + 条件变量」而不是往队列里塞控制消息：一条消息入队时拿到递增序号，
     // 这里记住当时的最大序号作为本次目标，等 worker 把 sink flush 到该序号之后返回。
@@ -113,11 +121,14 @@ public:
         if (!should_log(level)) {
             return;
         }
-        auto message =
-            Message(level, name(), location, std::format(format, std::forward<Args>(args)...));
+        // 文本必须先被拥有：Message 只是视图（ADR-0012）。先格式化再建 header，
+        // 时间戳因此仍落在文本生成之后，与改动前一致。
+        auto text = std::format(format, std::forward<Args>(args)...);
+        auto header = Message(level, name(), location, {});
         // Flush 阈值在入队前折算：入队成功后由队列把屏障目标推到这一条。
-        auto reached_flush_level = message.level() >= flush_level();
-        auto admitted = queue_.admit(std::move(message), reached_flush_level);
+        auto reached_flush_level = level >= flush_level();
+        auto admitted = queue_.admit(detail::OwnedMessage(std::move(header), std::move(text)),
+                                     reached_flush_level);
         EnqueueOutcome::from(std::move(admitted)).report(err_handler_);
     }
 
@@ -130,7 +141,7 @@ private:
         Loss loss = Loss::None;
         std::string lost;  // 丢失条目的文本快照；入队成功时为空
 
-        // 队列给出的后果 → 上报口径。丢失条目的文本由队列在消息还活着时拷出，
+        // 队列给出的后果 → 上报口径。丢失条目的文本由队列从 OwnedMessage 移出，
         // 这里不再碰 Message：入队这一支已经把消息搬走了。
         static auto from(detail::admission admitted) -> EnqueueOutcome {
             switch (admitted.result) {
@@ -226,15 +237,15 @@ private:
     // 工作线程：整批取出、逐条投递，再一次性回报进度。投递与落盘都在队列锁外，
     // 「排空到哪一条为止」不再由这里判断——停止时队列先给完剩余的批，最后才给 finished。
     auto run(std::stop_token token) -> void {
-        auto batch = std::vector<Message>{};
+        auto batch = std::vector<detail::OwnedMessage>{};
         batch.reserve(detail::QueueBarrier::max_batch);
         for (;;) {
             batch.clear();  // 上一批的消息在锁外销毁
             auto step = queue_.next_work(token, batch);
             switch (step.next) {
                 case detail::work::kind::deliver:
-                    for (auto& message : batch) {
-                        write_to_sinks(message);
+                    for (auto& owned : batch) {
+                        write_to_sinks(owned.view());
                     }
                     queue_.note_delivered(step.last_sequence);
                     break;

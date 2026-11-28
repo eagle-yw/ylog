@@ -101,14 +101,16 @@ export struct FlushCountingSink {
 };
 
 // flush 卡在闸门上的 sink：worker 停在 flush 里时，生产者必须已经返回。
+// 只阻塞第一次 flush：冻结目标后可能分多轮刷写，测试只想观察「刷写进行中」这一刻。
 export struct GatedFlushSink {
     std::atomic<bool>* entered;
     std::counting_semaphore<1>* release;
 
     auto write(std::string_view) -> void {}
     auto flush() -> void {
-        *entered = true;
-        release->acquire();
+        if (!entered->exchange(true)) {
+            release->acquire();
+        }
     }
 };
 

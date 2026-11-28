@@ -1,0 +1,300 @@
+# Ylog 架构设计
+
+本文面向维护者与集成方，描述 Ylog 的模块边界、运行时结构、并发模型与不变量。图使用
+Mermaid，GitHub 可直接渲染。
+
+配套文档：
+
+- [数据流时序图](data-flow.md)：同步日志、异步入队/投递、flush 屏障、stop 排空、Registry
+  懒创建、文件轮转与按日轮转。
+- [流程图](flowcharts.md)：日志入口判定、溢出策略、worker 调度、失败上报与颜色决策。
+
+## 1. 设计基线
+
+| 决策 | 含义 | 依据 |
+| --- | --- | --- |
+| 单一模块入口 | 调用方只 `import ylog;`，内部按 partition 拆分 | [ylog.cppm](../../src/ylog.cppm) |
+| Sink 是唯一输出接缝 | `Sink` concept 只要求 `write(std::string_view)`；格式化由 `AnySink` 持有的 formatter 完成 | [ADR-0009](../adr/0009-universal-sinks-and-stdout-color.md) |
+| sink 集合创建期定型 | 构造后不可增删，只能逐 sink 改 pattern / formatter；空集合合法，语义是丢弃 | [ADR-0011](../adr/0011-sink-set-fixed-at-construction.md) |
+| `Message` 是非拥有视图 | 同步路径借用 thread_local payload；异步路径由队列中的 `OwnedMessage` 拥有文本 | [ADR-0012](../adr/0012-message-as-view-and-owned-async-message.md) |
+| 异步是独立组件 | `AsyncLogger` 不实现 `Sink`，每个实例独占一个工作线程与有界队列 | [ADR-0003](../adr/0003-async-as-separate-component.md) |
+| Registry 是唯一持有者 | `create`/`create_async` 只返回引用；`drop` 先摘除再在锁外析构 | [ADR-0007](../adr/0007-registry-namespace-and-ownership.md) |
+| 默认 logger 是 Registry 槽位 | `default` 保留、懒创建、常驻；初始集合恰好一个 `StdoutSink` | [ADR-0010](../adr/0010-default-logger-in-registry.md) |
+
+## 2. 分层架构
+
+```mermaid
+flowchart TB
+    subgraph Consumer["调用方"]
+        APP["应用代码"]
+    end
+
+    subgraph Public["公开面"]
+        LOGGING["ylog:logging<br/>自由函数 info / debug / ..."]
+        REG["Registry"]
+        LOGGER["Logger"]
+        ASYNC["AsyncLogger"]
+    end
+
+    subgraph Core["共享核心"]
+        BASE["detail::LoggerBase 模板基类<br/>name / level / flush_level / sinks"]
+        SINKSET["detail::SinkSet<br/>顺序扇出 + 失败锁存"]
+        ANYSINK["AnySink<br/>类型擦除 + formatter + 颜色"]
+        FMT["Formatter / PatternFormatter"]
+        MSG["Message / SourceLocation"]
+        LEVEL["Level"]
+        QUEUE["detail::QueueBarrier<br/>有界队列 + 序号屏障"]
+        WORKER["工作线程 run(stop_token)"]
+    end
+
+    subgraph Sinks["Sink 实现"]
+        STDOUT["StdoutSink"]
+        OSTREAM["OstreamSink"]
+        FILE["FileSink"]
+        ROT["RotatingFileSink"]
+        DAILY["DailyFileSink"]
+        CB["CallbackSink"]
+        RING["RingBufferSink"]
+        NULLS["NullSink"]
+    end
+
+    subgraph Support["内部支撑（不导出）"]
+        ERR["ylog_detail_errors<br/>fail_config / guard_call / failure_latch"]
+        OS["ylog_detail_os<br/>thread_id / pid / isatty / utc offset"]
+        LIFE["ylog:sink.file.lifecycle<br/>父目录 / 流打开 / 失败文案"]
+    end
+
+    APP --> LOGGING
+    APP --> REG
+    APP --> LOGGER
+    APP --> ASYNC
+
+    LOGGING --> REG
+    LOGGING --> LOGGER
+    REG --> LOGGER
+    REG --> ASYNC
+
+    LOGGER --> BASE
+    ASYNC --> BASE
+    BASE --> SINKSET
+    BASE --> MSG
+    LOGGER --> MSG
+
+    ASYNC --> QUEUE
+    QUEUE --> WORKER
+    WORKER --> SINKSET
+
+    SINKSET --> ANYSINK
+    ANYSINK --> FMT
+    ANYSINK --> STDOUT
+    ANYSINK --> OSTREAM
+    ANYSINK --> FILE
+    ANYSINK --> ROT
+    ANYSINK --> DAILY
+    ANYSINK --> CB
+    ANYSINK --> RING
+    ANYSINK --> NULLS
+
+    STDOUT --> OSTREAM
+    ROT --> LIFE
+    DAILY --> LIFE
+    FILE --> ERR
+    OSTREAM --> ERR
+    FMT --> ERR
+    FMT --> OS
+    MSG --> OS
+```
+
+要点：
+
+- `Logger` 与 `AsyncLogger` 共享 `detail::LoggerBase`，差异只在写入路径：同步直写，
+  异步入队。基类位于实现分区 `ylog:logger.base`，不向模块外导出。
+- 每个 `AnySink` 持有独立 `Formatter` 克隆，因此同一个 logger 的不同 sink 可以有不同
+  pattern，互不影响。
+- 文件类 sink 共用 `ylog:sink.file.lifecycle`，但轮转触发条件、命名和保留策略仍留在各自
+  sink 内。
+
+## 3. 模块依赖图
+
+箭头表示 `import` 方向（A → B 表示 A 依赖 B）。为避免连线过多，省略了各层到
+`ylog_detail_errors` / `ylog_detail_os` 的支撑依赖。
+
+```mermaid
+flowchart BT
+    LEVEL["ylog:level"]
+    MESSAGE["ylog:message"]
+    FORMATTER["ylog:formatter"]
+    SINK["ylog:sink"]
+    OSTREAM["ylog:sink.ostream"]
+    STDOUT["ylog:sink.stdout"]
+    FILE["ylog:sink.file"]
+    LIFE["ylog:sink.file.lifecycle"]
+    ROT["ylog:sink.file.rotating"]
+    DAILY["ylog:sink.file.daily"]
+    CALLBACK["ylog:sink.callback"]
+    RING["ylog:sink.ringbuffer"]
+    BASE["ylog:logger.base"]
+    LOGGER["ylog:logger"]
+    QUEUE["ylog:async.queue"]
+    ASYNC["ylog:async"]
+    REGISTRY["ylog:registry"]
+    LOGGING["ylog:logging"]
+    FACADE["ylog（主接口单元）"]
+
+    MESSAGE --> LEVEL
+    FORMATTER --> MESSAGE
+    SINK --> FORMATTER
+    OSTREAM --> SINK
+    STDOUT --> OSTREAM
+    FILE --> SINK
+    LIFE --> SINK
+    ROT --> LIFE
+    DAILY --> LIFE
+    CALLBACK --> SINK
+    RING --> SINK
+    BASE --> SINK
+    LOGGER --> BASE
+    QUEUE --> MESSAGE
+    ASYNC --> BASE
+    ASYNC --> QUEUE
+    REGISTRY --> LOGGER
+    REGISTRY --> ASYNC
+    REGISTRY --> STDOUT
+    LOGGING --> LOGGER
+    LOGGING --> REGISTRY
+    FACADE --> LOGGING
+    FACADE --> REGISTRY
+    FACADE --> ASYNC
+    FACADE --> LOGGER
+    FACADE --> FORMATTER
+    FACADE --> SINK
+    FACADE --> OSTREAM
+    FACADE --> STDOUT
+    FACADE --> FILE
+    FACADE --> ROT
+    FACADE --> DAILY
+    FACADE --> CALLBACK
+    FACADE --> RING
+```
+
+依赖保持单向：`level → message → formatter → sink → logger.base → logger/async → registry →
+logging`。`logging` 单独成区是为了避免 `registry` 与 `logger` 的分区循环
+（`default_logger()` 需要同时用到两者）。
+
+## 4. 核心类型职责
+
+| 类型 | 位置 | 职责 | 不负责 |
+| --- | --- | --- | --- |
+| `Level` | [level.cppm](../../src/level.cppm) | 严重性枚举、名称表与字符串解析 | 过滤决策 |
+| `SourceLocation` | [message.cppm](../../src/message.cppm) | 在调用点捕获文件/行号/函数 | 持有字符串 |
+| `Message` | [message.cppm](../../src/message.cppm) | 元信息 + 已格式化文本的只读视图 | 文本生命周期 |
+| `PatternFormatter` | [formatter.cppm](../../src/formatter.cppm) | pattern 编译、时间缓存、颜色区间 | 写输出设备 |
+| `AnySink` | [sink.cppm](../../src/sinks/sink.cppm) | 类型擦除、格式化、上色、两级锁 | 选择目的地 |
+| `SinkSet` | [sink.cppm](../../src/sinks/sink.cppm) | 顺序扇出、逐 sink 失败锁存 | 具体 I/O |
+| `LoggerBase` | [logger_base.cppm](../../src/logger_base.cppm) | 名称/级别/flush 阈值/sink 集合/级别便捷方法 | 写入策略 |
+| `Logger` | [logger.cppm](../../src/logger.cppm) | 调用线程格式化并同步扇出 | 队列、线程 |
+| `AsyncLogger` | [async.cppm](../../src/async.cppm) | 入队、工作线程、丢弃上报、flush 屏障 | Sink 协议实现 |
+| `QueueBarrier` | [async_queue.cppm](../../src/async_queue.cppm) | 有界队列、序号、溢出策略、停止排空 | 格式化与 I/O |
+| `Registry` | [registry.cppm](../../src/registry.cppm) | 按名称创建/查找/摘除、default 槽位 | 热路径写入 |
+
+## 5. 运行时结构与线程模型
+
+### 5.1 同步 Logger
+
+```mermaid
+flowchart LR
+    T["调用线程"] --> F["std::format<br/>写入 thread_local payload"]
+    F --> M["Message（借用 payload）"]
+    M --> S["SinkSet::write"]
+    S --> S1["AnySink 1"]
+    S --> S2["AnySink 2"]
+    S --> S3["AnySink N"]
+    S1 --> O1["输出设备"]
+    S2 --> O2["输出设备"]
+    S3 --> O3["输出设备"]
+```
+
+- 无额外线程；格式化、上色、I/O 都在调用线程完成。
+- 同步路径上自定义 sink 抛出的异常会沿 `SinkSet::write` 向调用方传播，后续 sink 不再执行；
+  内置 sink 的 I/O 失败不抛，走各自的 `err_handler`。
+- `flush_on(Level)` 在本次写出后立即 `flush()`。
+
+### 5.2 异步 AsyncLogger
+
+```mermaid
+flowchart LR
+    P1["生产者线程 1"] --> Q["QueueBarrier<br/>有界队列 + 序号"]
+    P2["生产者线程 2"] --> Q
+    P3["生产者线程 N"] --> Q
+    Q --> W["该实例独占的工作线程"]
+    W --> S["SinkSet"]
+    S --> D1["Sink 1"]
+    S --> D2["Sink 2"]
+    S --> D3["Sink N"]
+    C["flush() 调用方"] -.->|"arm/await 屏障"| Q
+```
+
+- 每个 `AsyncLogger` 独占一个 `std::jthread`，线程数随组件数增长。
+- 队列有界，容量与溢出策略在构造期固定。队列里只有消息，flush 不占槽位。
+- 生产者只做格式化、构造 `OwnedMessage`、入队与锁外上报，不等待落盘。
+- 工作线程整批取消息（上限 `max_batch = 64`），锁外投递，再回报已写序号。
+
+### 5.3 锁与同步点
+
+| 位置 | 保护对象 | 规则 |
+| --- | --- | --- |
+| `LoggerBase::level_` / `flush_level_` | 运行期可改配置 | `std::atomic` + relaxed 读写，热路径只读一次 |
+| `AnySink::formatter_mutex_` | formatter 实例、pattern 变更 | 格式化与 `color_range()` 在同一把锁内完成 |
+| `AnySink::output_mutex_` | 底层输出设备 | 只包住 `write` / `flush`，不嵌套 formatter 锁 |
+| `QueueBarrier::mutex_` | 队列、序号、屏障状态 | 锁内不做 sink I/O，不调 `ErrorHandler` |
+| `QueueBarrier` 三个条件变量 | 有活可干 / 有空间 / 已落盘 | `cv_ready_`、`cv_space_`、`cv_flushed_` 各司其职 |
+| `Registry::mutex_` | 名称表 | 不在持锁时 flush 或析构异步组件 |
+| `AsyncLogger::join_mutex_` | `join` 串行化 | 不跨到队列锁上，避免与 worker 互等 |
+| `RingBufferStore::mutex_` | 环形缓冲读写 | sink 家族中唯一的读侧锁 |
+| `detail::localtime_threadsafe` 的静态锁 | `std::localtime` 静态缓冲区 | formatter 与按日 sink 各自持有同类锁 |
+
+**锁顺序约束**：`formatter_mutex_` 与 `output_mutex_` 从不嵌套；`QueueBarrier::mutex_` 在
+投递、flush、上报之前释放；`Registry::mutex_` 不跨到异步组件的排空与 sink I/O。
+
+## 6. 关键不变量
+
+1. **sink 集合结构不可变**：`SinkSet` 没有 append，也不交出可移动的 `AnySink` 视图；逐 sink
+   只能经 `sink_count()` / `sink_pattern(i)` / `set_sink_pattern(i, …)` / `set_sink_formatter(i, …)`
+   配置，pattern 查询返回快照。
+2. **`Message` 只在投递期间有效**：同步路径活到 `SinkSet::write` 返回，异步路径活到
+   `OwnedMessage` 析构。没有 API 返回或保存 `Message`。
+3. **异步文本拥有权转移**：入队后文本归 `OwnedMessage`；丢弃/覆盖时用 `take_text()` 移出，
+   不再复制。
+4. **flush 屏障按序号结算**：`flush()` 是处理屏障——返回时，调用前已入队的消息都已交给
+   sink（排队期间被覆盖或丢弃的除外），且各 sink 的 `flush` 已被调用；它不保证 sink 写入
+   成功，也不保证持久化；`stop()` 不隐式 flush。
+5. **停止先固定排空集合**：`begin_stop()` 之后的入队一律拒绝；停止前已入队的消息由 worker
+   FIFO 排空后才退出。排空只保证交给 sink，不额外发起最终 flush。
+6. **异步失败不上抛**：worker 上的 sink 失败、丢弃、覆盖、停止后入队都收敛到
+   `ErrorHandler`；同步路径上自定义 sink 抛出的异常则照常传播（内置 sink 自行上报）。
+   异步生产者线程上的格式化异常不受 worker 的异常守卫覆盖，会向 `log()` 调用方传播。
+7. **default 槽位不可摘除**：`default_logger()` 缓存了引用，`drop("default")` 恒为 `false`，
+   `drop_all()` 跳过它。
+
+## 7. 扩展点
+
+| 扩展点 | 接入方式 | 约束 |
+| --- | --- | --- |
+| 自定义 Sink | 实现 `write(std::string_view)`，经 `AnySink{sink, pattern}` 放进 `LoggerConfig::sinks` | 行视图只在 `write` 期间有效；实现本身无锁，由 `AnySink::output_mutex_` 串行化 |
+| 自定义 pattern flag | `PatternFormatter::add_flag(char, handler)`，满足 `PatternFlag` concept | handler 可复制、`format` 非 const；同一 formatter 不会被多线程并发 format |
+| 自定义 Formatter | 实现 `Formatter` 并 `clone()`，经 `AnySink{sink, std::unique_ptr<Formatter>}` 注入 | 必须提供 `pattern()`；`color_range()` 默认无区间 |
+| 自定义颜色行为 | sink 提供可选 `color_mode()`，由 `AnySink` 执行上色 | 返回 `Never` 的 sink 永不着色 |
+| 错误处理 | 各配置结构的 `err_handler` | 入参是借用视图；回调内不得重入同一组件的 `log()` / `flush()` / `stop()` |
+
+## 8. 相关 ADR
+
+- [0001 不兼容 spdlog API](../adr/0001-no-spdlog-api-compatibility.md)
+- [0003 异步作为独立组件](../adr/0003-async-as-separate-component.md)
+- [0004 自定义 pattern flag 接缝](../adr/0004-pattern-flag-seam.md)
+- [0005 文件轮转与按日 sink 语义](../adr/0005-file-rotation-and-daily-sink.md)
+- [0007 Registry 的命名空间与所有权](../adr/0007-registry-namespace-and-ownership.md)
+- [0008 共享日志基座放在实现分区](../adr/0008-shared-logger-base.md)
+- [0009 通用 sink 家族与 stdout 颜色](../adr/0009-universal-sinks-and-stdout-color.md)
+- [0010 default logger 归 Registry 持有](../adr/0010-default-logger-in-registry.md)
+- [0011 sink 集合在创建期定型](../adr/0011-sink-set-fixed-at-construction.md)
+- [0012 Message 是非拥有视图](../adr/0012-message-as-view-and-owned-async-message.md)

@@ -294,6 +294,8 @@ TEST(RotatingFileSinkTest, ReportsRotationFailureToHandler) {
         sink.flush();
     });
     EXPECT_FALSE(reported.empty());
+    // 活动文件改名失败时它仍在原位：重开不能截断，旧内容必须保留。
+    EXPECT_EQ(read_all(active), "abc");
     std::filesystem::remove_all(directory);
 }
 

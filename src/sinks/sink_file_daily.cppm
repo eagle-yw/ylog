@@ -4,6 +4,7 @@ import std;
 import :sink;
 import :sink.file.lifecycle;
 import ylog_detail_errors;
+import ylog_detail_os;
 
 namespace ylog {
 
@@ -17,21 +18,11 @@ inline auto fail_daily_config(std::string_view reason) -> void {
     ylog_detail_errors::fail_config(std::format("DailyFileSink: {}", reason));
 }
 
-inline auto daily_localtime(std::time_t seconds) -> std::tm {
-    static std::mutex mutex;
-    auto lock = std::lock_guard(mutex);
-    auto result = std::tm{};
-    if (auto* value = std::localtime(&seconds); value != nullptr) {
-        result = *value;
-    }
-    return result;
-}
-
 inline auto daily_path(const std::string& filename, std::chrono::system_clock::time_point now)
     -> std::filesystem::path {
     auto path = std::filesystem::path(filename);
     auto [stem, extension] = split_stem_and_extension(filename);
-    auto value = daily_localtime(std::chrono::system_clock::to_time_t(now));
+    auto value = ylog_detail_os::localtime(std::chrono::system_clock::to_time_t(now));
     auto date =
         std::format("{:04d}-{:02d}-{:02d}", value.tm_year + 1900, value.tm_mon + 1, value.tm_mday);
     return path.parent_path() / std::format("{}_{}{}", stem, date, extension);
@@ -39,7 +30,7 @@ inline auto daily_path(const std::string& filename, std::chrono::system_clock::t
 
 inline auto next_midnight(std::chrono::system_clock::time_point now)
     -> std::chrono::system_clock::time_point {
-    auto value = daily_localtime(std::chrono::system_clock::to_time_t(now));
+    auto value = ylog_detail_os::localtime(std::chrono::system_clock::to_time_t(now));
     value.tm_hour = 0;
     value.tm_min = 0;
     value.tm_sec = 0;
@@ -116,13 +107,19 @@ public:
 
 private:
     auto rotate_(std::chrono::system_clock::time_point now) -> void {
-        stream_.close();
-        current_path_ = detail::daily_path(config_.filename, now);
-        current_path_existed_ = detail::path_exists(current_path_);
-        stream_.reopen(current_path_, config_.truncate_on_open, config_.err_handler,
-                       "open after rotate");
+        auto next_path = detail::daily_path(config_.filename, now);
+        auto next_existed = detail::path_exists(next_path);
+        // 新文件打开成功后才提交活动路径、下次边界与保留状态。失败时保持旧状态，
+        // 下一次写入仍满足 now >= next_rotation_，会再次尝试打开——不会整天不再重开，
+        // 也不会把没建成的路径塞进保留列表。
+        if (!stream_.reopen(next_path, config_.truncate_on_open, config_.err_handler,
+                            "open after rotate")) {
+            return;
+        }
+        current_path_ = next_path;
+        current_path_existed_ = next_existed;
         next_rotation_ = detail::next_midnight(now);
-        if (!current_path_existed_) {
+        if (!next_existed) {
             created_files_.push_back(current_path_);
         }
     }
