@@ -83,7 +83,7 @@ TEST(AsyncLoggerTest, SinksConfigureIndividually) {
     EXPECT_EQ(first_sink.snapshot().back(), "Info|shared\n");
     EXPECT_EQ(second_sink.snapshot().back(), "Info|shared\n");
 
-    // 逐 sink 配置：sinks() 交出的元素仍可改，改一个不影响另一个。
+    // 逐 sink 配置：下标接口只改一个 sink，不影响另一个。
     logger.set_sink_pattern(0, "%v");
     logger.info({}, "own");
     ASSERT_TRUE(wait_until([&first] {

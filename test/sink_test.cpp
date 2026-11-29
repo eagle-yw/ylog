@@ -44,8 +44,8 @@ TEST(GenericSinkTest, FanOutKeepsConfiguredSinkOrder) {
 }
 
 TEST(SinkTest, SinkSetIsStructurallyImmutable) {
-    // 「结构不可变」由类型保证：可移动构造（vector 扩容需要），不可移动赋值（sinks()
-    // 只能配置元素）。
+    // 「结构不可变」由类型保证：可移动构造（vector 扩容需要），不可移动赋值
+    // （集合只能经下标接口配置元素）。
     static_assert(std::is_move_constructible_v<ylog::AnySink>);
     static_assert(!std::is_move_assignable_v<ylog::AnySink>);
 }

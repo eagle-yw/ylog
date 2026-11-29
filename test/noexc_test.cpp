@@ -110,7 +110,7 @@ auto universal_sinks_behave() -> void {
     check(reports->load(std::memory_order_relaxed) == 1, "ostream sink reports a failure once");
 }
 
-// 公共面在无异常构建下同样可用：should_log 守门、sinks() 视图、set_formatter 扇出、
+// 公共面在无异常构建下同样可用：should_log 守门、sink 下标接口、set_formatter 扇出、
 // flush_on 的计数。
 auto logger_public_surface_behaves() -> void {
     struct CountingFlushSink {

@@ -127,7 +127,7 @@ public:
           formatter_(std::move(other.formatter_)) {}
 
     // 不提供移动赋值：sink 集合在创建期定型，结构不可变由类型保证，
-    // 而不是靠「sinks() 的调用方自觉不替换元素」这条注释。
+    // 而不是靠调用方自觉不替换元素。
     auto operator=(AnySink&& other) noexcept -> AnySink& = delete;
 
     ~AnySink() = default;
@@ -222,7 +222,7 @@ namespace detail {
 // 两级锁与 formatter 归属都在 AnySink 里，这里只负责「按顺序对每个
 // sink 做一次动作」。同步路径让异常照常外传；异步路径用带回调的重载把失败收敛成上报。
 //
-// 存储是两个等长向量：sinks_ 必须是 AnySink 的连续数组（sinks() 把它直接交出去），
+// 存储是两个等长向量：sinks_ 必须是 AnySink 的连续数组（下标接口按索引直接访问元素），
 // 所以失败状态不能和它挤在同一个元素里。两者只在构造期一起定型。
 class SinkSet {
 public:

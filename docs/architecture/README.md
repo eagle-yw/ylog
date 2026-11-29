@@ -14,11 +14,11 @@ Mermaid，GitHub 可直接渲染。
 | 决策 | 含义 | 依据 |
 | --- | --- | --- |
 | 单一模块入口 | 调用方只 `import ylog;`，内部按 partition 拆分 | [ylog.cppm](../../src/ylog.cppm) |
-| Sink 是唯一输出接缝 | `Sink` concept 只要求 `write(std::string_view)`；格式化由 `AnySink` 持有的 formatter 完成 | [sink.cppm](../../src/sinks/sink.cppm) |
+| Sink 是唯一输出目的地接缝 | `Sink` concept 只要求 `write(std::string_view)`；`flush` / `color_mode` 由 `detail::sink_traits` 统一探测；内置 sink 的 I/O 失败由 `failure_reporter` 按 latch / every 策略上报 | [sink.cppm](../../src/sinks/sink.cppm) |
 | sink 集合创建期定型 | 构造后不可增删，只能逐 sink 改 pattern / formatter；空集合合法，语义是丢弃 | [registry.cppm](../../src/registry.cppm) |
 | `Message` 是非拥有视图 | 同步路径借用 thread_local payload；异步路径由队列中的 `OwnedMessage` 拥有文本 | [message.cppm](../../src/message.cppm) |
 | 异步是独立组件 | `AsyncLogger` 不实现 `Sink`，每个实例独占一个工作线程与有界队列 | [async.cppm](../../src/async.cppm) |
-| Registry 是唯一持有者 | `create`/`create_async` 只返回引用；`drop` 先摘除再在锁外析构 | [registry.cppm](../../src/registry.cppm) |
+| Registry 持有共享句柄 | `create`/`get` 交出 `shared_ptr`；`drop` 只摘除表项，最后一个句柄释放时才析构（异步组件此时排空） | [registry.cppm](../../src/registry.cppm) |
 | 默认 logger 是 Registry 槽位 | `default` 保留、懒创建、常驻；初始集合恰好一个 `StdoutSink` | [registry.cppm](../../src/registry.cppm) |
 
 ## 2. 分层架构
@@ -122,6 +122,8 @@ flowchart TB
 ```mermaid
 flowchart BT
     LEVEL["ylog:level"]
+    CLOCKTYPES["ylog:clock.types"]
+    CLOCK["ylog:clock"]
     MESSAGE["ylog:message"]
     FORMATTER["ylog:formatter"]
     SINK["ylog:sink"]
@@ -136,13 +138,17 @@ flowchart BT
     BASE["ylog:logger.base"]
     LOGGER["ylog:logger"]
     QUEUE["ylog:async.queue"]
+    ASYNCTYPES["ylog:async.types"]
     ASYNC["ylog:async"]
     REGISTRY["ylog:registry"]
     LOGGING["ylog:logging"]
     FACADE["ylog（主接口单元）"]
 
     MESSAGE --> LEVEL
+    MESSAGE --> CLOCKTYPES
+    CLOCK --> CLOCKTYPES
     FORMATTER --> MESSAGE
+    FORMATTER --> CLOCK
     SINK --> FORMATTER
     OSTREAM --> SINK
     STDOUT --> OSTREAM
@@ -150,13 +156,20 @@ flowchart BT
     LIFE --> SINK
     ROT --> LIFE
     DAILY --> LIFE
+    DAILY --> CLOCK
     CALLBACK --> SINK
     RING --> SINK
     BASE --> SINK
+    BASE --> CLOCKTYPES
+    BASE --> CLOCK
     LOGGER --> BASE
+    LOGGER --> CLOCKTYPES
     QUEUE --> MESSAGE
+    QUEUE --> ASYNCTYPES
     ASYNC --> BASE
     ASYNC --> QUEUE
+    ASYNC --> CLOCKTYPES
+    ASYNC --> ASYNCTYPES
     REGISTRY --> LOGGER
     REGISTRY --> ASYNC
     REGISTRY --> STDOUT
@@ -168,6 +181,7 @@ flowchart BT
     FACADE --> LOGGER
     FACADE --> FORMATTER
     FACADE --> SINK
+    FACADE --> CLOCKTYPES
     FACADE --> OSTREAM
     FACADE --> STDOUT
     FACADE --> FILE
@@ -177,8 +191,9 @@ flowchart BT
     FACADE --> RING
 ```
 
-依赖保持单向：`level → message → formatter → sink → logger.base → logger/async → registry →
-logging`。`logging` 单独成区是为了避免 `registry` 与 `logger` 的分区循环
+依赖保持单向：`level` / `clock.types` → `message` → `formatter` → `sink` → `logger.base` →
+`logger` / `async` → `registry` → `logging`。`clock` 是实现分区，只被 `formatter`、
+`logger.base` 与按日 sink 使用；公开面只导出 `clock.types`。`logging` 单独成区是为了避免 `registry` 与 `logger` 的分区循环
 （`default_logger()` 需要同时用到两者）。
 
 ## 4. 核心类型职责
@@ -239,14 +254,15 @@ flowchart LR
 - 每个 `AsyncLogger` 独占一个 `std::jthread`，线程数随组件数增长。
 - 队列有界，容量与溢出策略在构造期固定。队列里只有消息，flush 不占槽位。
 - 生产者只做格式化（写入复用的 staging 缓冲）、swap 入队与锁外上报，不等待落盘。
-- 工作线程整批取消息（上限 `max_batch = 64`），锁外投递，再回报已写序号。
+- 工作线程把整条循环交给 `QueueBarrier::run(deliver, flush_sinks)`：队列自己取批、结算，
+  按批回调投递（上限 `max_batch = 64`），`AsyncLogger` 只提供投递与落盘两个动作。
 
 ### 5.3 锁与同步点
 
 | 位置 | 保护对象 | 规则 |
 | --- | --- | --- |
 | `LoggerBase::level_` / `flush_level_` | 运行期可改配置 | `std::atomic` + relaxed 读写，热路径只读一次 |
-| `AnySink::formatter_mutex_` | formatter 实例、pattern 变更 | 格式化与 `color_range()` 在同一把锁内完成 |
+| `AnySink::formatter_mutex_` | formatter 实例、pattern 变更 | 格式化与上色区间在同一次调用内交出 |
 | `AnySink::output_mutex_` | 底层输出设备 | 只包住 `write` / `flush`，不嵌套 formatter 锁 |
 | `QueueBarrier::mutex_` | 队列、序号、屏障状态 | 锁内不做 sink I/O，不调 `ErrorHandler` |
 | `QueueBarrier` 三个条件变量 | 有活可干 / 有空间 / 已落盘 | `cv_ready_`、`cv_space_`、`cv_flushed_` 各司其职 |
@@ -284,7 +300,7 @@ flowchart LR
 | --- | --- | --- |
 | 自定义 Sink | 实现 `write(std::string_view)`，经 `AnySink{sink, pattern}` 放进 `LoggerConfig::sinks` | 行视图只在 `write` 期间有效；实现本身无锁，由 `AnySink::output_mutex_` 串行化 |
 | 自定义 pattern flag | `PatternFormatter::add_flag(char, handler)`，满足 `PatternFlag` concept | handler 可复制、`format` 非 const；同一 formatter 不会被多线程并发 format |
-| 自定义 Formatter | 实现 `Formatter` 并 `clone()`，经 `AnySink{sink, std::unique_ptr<Formatter>}` 注入 | 必须提供 `pattern()`；`color_range()` 默认无区间 |
+| 自定义 Formatter | 实现 `Formatter` 并 `clone()`，经 `AnySink{sink, std::unique_ptr<Formatter>}` 注入 | 必须提供 `pattern()`；`format()` 返回本次上色区间（无颜色时返回空区间） |
 | 自定义颜色行为 | sink 提供可选 `color_mode()`，由 `AnySink` 执行上色 | 返回 `Never` 的 sink 永不着色 |
 | 错误处理 | 各配置结构的 `err_handler` | 入参是借用视图；回调内不得重入同一组件的 `log()` / `flush()` / `stop()` |
 

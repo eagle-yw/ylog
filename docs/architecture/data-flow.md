@@ -33,8 +33,8 @@ sequenceDiagram
         loop 每个 AnySink，按创建顺序
             S->>A: write(message)
             A->>A: scratch.clear()
-            A->>F: format(message, scratch)<br/>持有 formatter_mutex_
-            F-->>A: 整行文本与 color_range
+            A->>F: format(message, scratch)<br/>持有 formatter_mutex_<br/>返回上色区间
+            F-->>A: 整行文本与 ColorRange
             A->>A: 取 output_mutex_<br/>若 color_mode != Never<br/>按区间插入 ANSI
             A->>K: write(scratch)
         end
@@ -153,24 +153,22 @@ sequenceDiagram
     participant S as SinkSet
     participant K as 底层 Sink
 
+    W->>Q: run(deliver, flush_sinks)
     loop 直到 finished
-        W->>Q: next_work(batch)
-        Q->>Q: cv_ready_.wait<br/>队列非空 或 有未结算屏障目标
+        Q->>Q: 屏障锁：结算上一批水位<br/>算最早待结算边界
         alt 屏障目标之内已全部写出
-            Q-->>W: flush(target)
+            Q->>W: flush_sinks 回调
             W->>S: flush_sinks()
             S->>K: 逐 sink flush
-            W->>Q: note_flushed(target)
+            Q->>Q: note_flushed(target)
         else 队列非空
             Q->>Q: 锁外 try_pop，逐条与批次条目 swap 缓冲<br/>上限 = min(64, 边界 - 队首位置)
-            Q-->>W: deliver(count)
-            W->>S: 逐条 write_to_sinks(batch[i].view())
-            W->>Q: 下一轮入口结算 pending_delivered_
+            Q->>W: deliver(message)
+            W->>S: write_to_sinks(message)
         else 队列空且无待结算目标
-            Q-->>W: finished
             Q->>Q: 先等 inflight_ 归零（停机时才走）
             Q->>Q: worker_finished_ = true
-            Q->>W: notify_all
+            Q-->>W: 循环结束
         end
     end
 ```
@@ -196,7 +194,7 @@ sequenceDiagram
     participant W as 工作线程
     participant S as SinkSet
 
-    C->>Q: arm_barrier()
+    C->>Q: flush(flush_sinks)
     Q->>Q: target = enqueue_pos_（位置即序号）
     alt worker_finished_
         Q-->>C: worker_gone
@@ -212,17 +210,10 @@ sequenceDiagram
         C->>Q: await_barrier(target)
         Q->>Q: cv_flushed_.wait<br/>flushed_sequence_ >= target
         loop worker 继续处理
-            W->>Q: next_work()
-            alt 已写序号 >= 最早的待结算边界
-                Q-->>W: flush(boundary)
-                W->>S: flush_sinks()
-                W->>Q: note_flushed(boundary)<br/>flushed = max(...)
-                Q->>C: cv_flushed_.notify_all()
-            else 队列非空
-                Q-->>W: deliver(batch)
-                W->>S: write_to_sinks(...)
-                W->>Q: 下一轮入口结算 pending_delivered_
-            end
+            Q->>W: flush_sinks 回调
+            W->>S: flush_sinks()
+            Q->>Q: note_flushed(boundary)<br/>flushed = max(...)
+            Q->>C: cv_flushed_.notify_all()
         end
         C-->>C: 屏障满足，返回
     end
@@ -256,17 +247,16 @@ sequenceDiagram
     A->>A: lock join_mutex_
     A->>W: join()
     loop 直到队列排空且屏障结清
-        W->>Q: next_work(batch)
+        Q->>Q: 工作循环内部结算水位、算待结算边界
         alt 有未结算屏障目标且已写出
-            Q-->>W: flush(target)
+            Q->>W: flush_sinks 回调
             W->>S: flush_sinks()
-            W->>Q: note_flushed(target)
+            Q->>Q: note_flushed(target)
         else 队列非空
-            Q-->>W: deliver(batch)
-            W->>S: 逐条 write_to_sinks()
-            W->>Q: 下一轮入口结算 pending_delivered_
+            Q->>W: deliver(message)
+            W->>S: write_to_sinks(message)
         else 队列空、无待结算、且 inflight_ 归零
-            Q-->>W: finished
+            Q-->>W: 循环结束
             Q->>Q: worker_finished_ = true
             Q->>C: notify_all<br/>唤醒 space / flushed / ready 等待者
         end
@@ -323,8 +313,9 @@ sequenceDiagram
 
 ## 7. Registry：创建与摘除
 
-Registry 是唯一持有者。创建失败不会留下空槽位；摘除先把条目移出表，再在锁外析构，
-因此异步组件的排空发生在 `drop()` 返回之前。
+Registry 持有表项，创建与查找交出共享句柄（`shared_ptr`）。创建失败不会留下空槽位；
+摘除只移出表项：没有其它句柄时析构（含异步排空）发生在 `drop()` 返回之前，仍有句柄时
+推迟到最后一个句柄释放。
 
 ```mermaid
 sequenceDiagram
@@ -348,7 +339,7 @@ sequenceDiagram
             A->>Q: 构造有界队列
             A->>W: 启动 jthread
             R->>R: entries_.try_emplace(name).asynchronous = ...
-            R-->>C: AsyncLogger 引用
+            R-->>C: shared_ptr<AsyncLogger>
         end
     end
 
@@ -356,11 +347,14 @@ sequenceDiagram
     R->>R: lock mutex_
     R->>R: 从 entries_ 移出 Entry
     R->>R: unlock
-    R->>A: Entry 在锁外析构
-    A->>Q: begin_stop()
-    A->>W: request_stop()
-    A->>W: join()
-    R-->>C: true（排空已完成）
+    alt 没有其它句柄
+        R->>A: Entry 在锁外释放 → 析构
+        A->>Q: begin_stop()
+        A->>W: join()
+        R-->>C: true（排空已完成）
+    else 调用方仍持有句柄
+        R-->>C: true（析构推迟到最后一个句柄释放）
+    end
 ```
 
 ## 8. 大小轮转：RotatingFileSink

@@ -40,6 +40,9 @@ _Avoid_: memory sink、ringbuffer
 **Formatter**：将 `Message` 按模式转换为输出文本的规则。
 _Avoid_: 格式器、layout、pattern engine
 
+**ColorRange**：一次 `Formatter::format` 调用标出的上色区间，左闭右开；随返回值交出，空区间表示不着色。`AnySink` 在写出前按它在文本两侧插入 ANSI 序列。
+_Avoid_: 颜色位置、高亮区间
+
 **FieldFormat**：由聚合类型字段生成的格式串，供 Formatter 展开 Message。
 _Avoid_: 字段模板、format_info
 
@@ -55,7 +58,7 @@ _Avoid_: 异步记录器、async sink
 **OverflowPolicy**：`AsyncLogger` 队列满时的处置方式，构造后不可变。`Block` 等待空位，`OverrunOldest` 覆盖最旧的一条，`DiscardNew` 丢弃新来的一条。
 _Avoid_: 背压策略、丢弃模式
 
-**ErrorHandler**：热路径失败的通知回调，形如 `std::function<void(std::string_view)>`；既是 `AsyncLogger` 的配置，也是各 Sink 配置结构体的 `err_handler`。入参是借用视图，只在调用期间有效。默认实现按 sink 各持一份约 1 秒的限频窗口。
+**ErrorHandler**：热路径失败的通知回调，形如 `std::function<void(std::string_view)>`；既是 `AsyncLogger` 的配置，也是各 Sink 配置结构体的 `err_handler`。入参是借用视图，只在调用期间有效。默认实现按 sink 各持一份约 1 秒的限频窗口。内置 sink 的 I/O 失败由 `detail::failure_reporter` 统一上报：构造期选定 `latch`（同一次故障只报一次，成功一次后复位）或 `every`（每次失败都报，频率交给 handler）。
 _Avoid_: 错误回调、日志回调
 
 **无锁环**：`AsyncLogger` 的队列实现。入队与出队各自 CAS 一个单调递增的位置计数器，位置本身就是消息序号；生产与消费的快路径不取互斥量，屏障/停止/等待另用一把锁。取代了早期「环形槽 + 惰性扩容」的存储形态。
@@ -94,7 +97,7 @@ _Avoid_: 自动 flush、flush 间隔
 **丢弃上报 / 覆盖上报**：非阻塞策略每丢掉一条消息就经 ErrorHandler 通知一次；组件不提供丢弃计数器。
 _Avoid_: 丢弃统计、溢出次数
 
-**Registry**：按名称管理 `Logger` 实例的集中位置，负责创建、查找与移除；创建是 sink 集合的定型点。
+**Registry**：按名称管理 `Logger` 实例的集中位置，负责创建、查找与移除；创建是 sink 集合的定型点。表项由 `shared_ptr` 持有，`create` / `get` 交出共享句柄；`drop` 只摘除表项，最后一个句柄释放时才析构。已占用的名字（含保留名 `default`）一律拒绝，创建只有这一条后置条件。
 _Avoid_: 日志管理器、factory
 
 **Default 槽位**：Registry 中名为 `default` 的常驻条目，由 `Registry::default_logger()` 独家创建，初始 Sink Set 就是一个 `StdoutSink`；不可摘除，因为自由函数缓存了它的引用。`default` 是**保留名**：它先于槽位创建生效，`create_async("default")` 无条件拒绝且不留槽位，而 `contains("default")` 在首次使用前仍为 `false`。

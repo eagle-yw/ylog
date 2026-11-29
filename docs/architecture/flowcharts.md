@@ -23,7 +23,7 @@ flowchart TD
     L --> M{"入队结果"}
     M -- "成功 / 覆盖" --> N["通知 worker"]
     M -- "丢弃 / 拒绝" --> O["锁外 err_handler 上报"]
-    N --> P["worker next_work"]
+    N --> P["QueueBarrier::run 循环"]
     P --> Q{"下一步"}
     Q -- "deliver" --> R["批量 write_to_sinks"]
     Q -- "flush" --> S["flush_sinks"]
@@ -109,13 +109,15 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["next_work(batch)"] --> B["屏障锁：结算上一批水位<br/>算最早待结算边界"]
+    A["QueueBarrier::run(deliver, flush_sinks)"] --> B["屏障锁：结算上一批水位<br/>算最早待结算边界"]
     B --> C{"processed_sequence_ >= 边界?"}
-    C -- "是" --> E["返回 flush(boundary)"]
+    C -- "是" --> E["flush_sinks() 后 note_flushed(boundary)"]
     C -- "否" --> D["锁外 try_pop 一批<br/>上限 = min(64, 边界 - 队首位置)"]
     D --> F{"取到消息?"}
     F -- "是" --> G["屏障锁：登记 pending_delivered_<br/>积压低水位时 notify 生产者"]
-    G --> I["返回 deliver"]
+    G --> I["逐条 deliver(message)<br/>投递后 shrink_if_large"]
+    I --> B
+    E --> B
     F -- "否" --> J{"stopping_ ?"}
     J -- "是" --> K["等 inflight_ 归零"]
     K --> L{"环为空?"}
@@ -131,9 +133,9 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["flush()"] --> B["arm_barrier：target = enqueue_pos_"]
+    A["flush(flush_sinks)"] --> B["arm_barrier：target = enqueue_pos_"]
     B --> C{"worker_finished_ ?"}
-    C -- "是" --> D["worker_gone<br/>调用线程直接 flush_sinks()"]
+    C -- "是" --> D["worker_gone<br/>调用传入的 flush_sinks()"]
     C -- "否" --> E{"flushed_sequence_ >= target ?"}
     E -- "是" --> F["satisfied：直接返回"]
     E -- "否" --> G["flush_requests_.insert(target)<br/>notify worker"]
@@ -191,7 +193,9 @@ flowchart TD
 
     B -- "同步路径：自定义 sink 抛出" --> G0["SinkSet 同步重载不捕获<br/>向调用方传播<br/>剩余 sink 不再执行"]
 
-    B -- "异步路径：sink write / flush 抛错" --> G["guard_call 捕获<br/>或 sink 内部流状态检查"]
+    B -- "异步路径：sink write / flush 抛错" --> G["guard_call 捕获"]
+    B -- "内置 sink：流 / 文件系统失败" --> G1["failure_reporter 按构造期策略<br/>latch：一次 episode 只报<br/>every：每次失败都报"]
+    G1 --> J
     G --> H{"失败?"}
     H -- "否" --> I["继续"]
     H -- "是" --> J["err_handler(message)"]
@@ -212,9 +216,8 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["AnySink::write(message)"] --> B["formatter_->format(message, scratch)"]
-    B --> C["取 formatter_->color_range()"]
-    C --> D{"sink.color_mode() != Never ?"}
+    A["AnySink::write(message)"] --> B["formatter_->format(message, scratch)<br/>返回 ColorRange"]
+    B --> D{"sink.color_mode() != Never ?"}
     D -- "否" --> E["原样写出整行"]
     D -- "是" --> F{"区间有效?<br/>start < end 且 end <= size"}
     F -- "否" --> E

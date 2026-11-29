@@ -24,6 +24,6 @@ void demo_runtime() {
     logger.error({}, "error 触发 flush");
     std::println("flush 阈值 = {}", ylog::level_name(logger.flush_level()));
 
-    // sinks() 给出结构不可变的视图：集合在构造期定型，元素仍可各自配置。
+    // sink 集合在构造期定型，这里只读数量；逐 sink 配置走下标接口。
     std::println("sink 数 = {}", logger.sink_count());
 }
