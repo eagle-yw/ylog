@@ -106,23 +106,7 @@ public:
     template <typename Deliver, typename Flush>
     auto run(Deliver&& deliver, Flush&& flush_sinks) -> void {
         auto batch = std::array<OwnedMessage, max_batch>{};
-        for (;;) {
-            auto step = next_work(batch);
-            switch (step.kind) {
-                case Work::Kind::deliver:
-                    for (auto index = std::size_t{0}; index < step.count; ++index) {
-                        deliver(batch[index].view());
-                        // 长消息不保留容量，避免内存随最大消息放大。
-                        batch[index].shrink_if_large();
-                    }
-                    break;
-                case Work::Kind::flush:
-                    flush_sinks();
-                    note_flushed(step.target);
-                    break;
-                case Work::Kind::finished:
-                    return;
-            }
+        while (execute_work(batch, deliver, flush_sinks, true)) {
         }
     }
 
@@ -131,26 +115,7 @@ public:
     template <typename Deliver, typename Flush>
     auto drain(Deliver&& deliver, Flush&& flush_sinks) -> void {
         auto batch = std::array<OwnedMessage, max_batch>{};
-        for (;;) {
-            auto step = next_work_impl(batch, false);
-            if (!step) {
-                return;
-            }
-            switch (step->kind) {
-                case Work::Kind::deliver:
-                    for (auto index = std::size_t{0}; index < step->count; ++index) {
-                        deliver(batch[index].view());
-                        // 长消息不保留容量，避免内存随最大消息放大。
-                        batch[index].shrink_if_large();
-                    }
-                    break;
-                case Work::Kind::flush:
-                    flush_sinks();
-                    note_flushed(step->target);
-                    break;
-                case Work::Kind::finished:
-                    return;
-            }
+        while (execute_work(batch, deliver, flush_sinks, false)) {
         }
     }
 
@@ -227,6 +192,36 @@ private:
         Kind kind = Kind::satisfied;
         std::size_t target = 0;
     };
+
+    // run / drain 共用的一步：取一步工作并执行，返回 false 表示循环结束。
+    // wait_when_empty == false 时取不到工作立即结束（同步泵），否则等待。
+    template <typename Deliver, typename Flush>
+    auto execute_work(std::array<OwnedMessage, max_batch>& batch,
+                      Deliver& deliver,
+                      Flush& flush_sinks,
+                      bool wait_when_empty) -> bool {
+        auto work = wait_when_empty ? std::optional<Work>{next_work(batch)}
+                                    : next_work_impl(batch, false);
+        if (!work) {
+            return false;
+        }
+        switch (work->kind) {
+            case Work::Kind::deliver:
+                for (auto index = std::size_t{0}; index < work->count; ++index) {
+                    deliver(batch[index].view());
+                    // 长消息不保留容量，避免内存随最大消息放大。
+                    batch[index].shrink_if_large();
+                }
+                return true;
+            case Work::Kind::flush:
+                flush_sinks();
+                note_flushed(work->target);
+                return true;
+            case Work::Kind::finished:
+                return false;
+        }
+        return false;
+    }
 
     // 工作线程的唯一判定点。返回 flush 时 run() 落盘后调 note_flushed；
     // 返回 deliver 时按 Work::count 投递 batch 的前 count 条，再调一次本函数
