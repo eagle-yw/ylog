@@ -44,7 +44,7 @@ flowchart TB
         MSG["Message / SourceLocation"]
         LEVEL["Level"]
         QUEUE["detail::QueueBarrier<br/>有界队列 + 序号屏障"]
-        WORKER["工作线程 run(stop_token)"]
+        WORKER["工作线程 run()<br/>无锁环取批"]
     end
 
     subgraph Sinks["Sink 实现"]

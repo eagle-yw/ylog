@@ -29,10 +29,30 @@ export auto default_error_handler() -> ErrorHandler {
 export struct AsyncLoggerConfig {
     std::string name{};  // Registry 创建时按名覆盖
     Level level = Level::Info;
+    // 队列容量。既是严格上界，也是**预留内存**：无锁环的槽位一次成型（ADR-0014），
+    // 常驻约 queue_capacity × 224 字节（默认 8192 约 1.8 MB）。大容量要自行评估。
     std::size_t queue_capacity = 8192;
     OverflowPolicy overflow_policy = OverflowPolicy::Block;
     ErrorHandler err_handler = default_error_handler();
     std::vector<AnySink> sinks{};  // 默认空：零 sink 合法，语义是丢弃
+};
+
+// 队列交接的诊断快照：准入次数、实际唤醒次数、批次数与已投递条数。默认构建
+// （未开 YLOG_ASYNC_DIAGNOSTICS）恒为 0，热路径没有额外操作。它不是稳定接口，
+// 只用于衡量交接成本（见 ADR-0014）。
+//
+// 它与 detail::QueueDiagnostics 字段一一对应：后者所在的实现分区不导出，公开面
+// 必须另立一份，所以字段列表是刻意重复的。增删字段时两处与 diagnostics() 的映射
+// 必须同步修改。
+export struct AsyncQueueStats {
+    std::uint64_t admits{0};
+    std::uint64_t wakeups{0};
+    std::uint64_t batches{0};
+    std::uint64_t delivered{0};
+    std::uint64_t admit_ns{0};    // 准入入口到结论的累计纳秒（含 CAS 重试与等待）
+    std::uint64_t admit_slow{0};  // 其中超过 1µs 的次数
+    std::uint64_t pop_ns{0};      // 工作线程取一批的累计纳秒
+    std::uint64_t pop_count{0};   // 对应的取批次数
 };
 
 // 异步日志组件：调用线程只做级别检查、Message 构造与入队，
@@ -54,7 +74,7 @@ public:
         : LoggerBase(std::move(config.name), config.level, std::move(config.sinks)),
           queue_(make_queue(config.queue_capacity, config.overflow_policy)),
           err_handler_(std::move(config.err_handler)) {
-        worker_ = std::jthread([this](std::stop_token token) { run(token); });
+        worker_ = std::jthread([this] { run(); });
     }
 
     AsyncLogger(const AsyncLogger&) = delete;
@@ -67,12 +87,12 @@ public:
 
     // 显式停机：排空后返回。可重复调用；停止后的每次 log() 都立即失败并各自上报。
     //
-    // 顺序固定为「先固定排空集合，再打断工作线程，最后 join」：排空集合必须是停止
+    // 顺序固定为「先固定排空集合，再等工作线程排空并 join」：排空集合必须是停止
     // 请求之前已入队的消息，否则持续生产者会在排空窗口里继续追加，worker 永远看不到
     // 空队列，join 挂住。join 用自己的锁，不能跨到队列锁上——worker 每轮都要队列锁。
+    // 工作线程观察的是队列内的停止标志，因此不需要再经 jthread 的 stop_token 唤醒。
     auto stop() -> void {
         queue_.begin_stop();
-        worker_.request_stop();
         std::lock_guard lock(join_mutex_);
         if (worker_.joinable()) {
             worker_.join();
@@ -86,6 +106,21 @@ public:
     // 「请求已登记」，不属于稳定接口，生产代码不应依赖。
     auto pending_flush_requests() const -> std::size_t { return queue_.pending_requests(); }
 
+    // 测试/诊断接缝：队列交接计数快照。不属于稳定接口，生产代码不应依赖。
+    auto diagnostics() const -> AsyncQueueStats {
+        auto stats = queue_.diagnostics();
+        return AsyncQueueStats{
+            .admits = stats.admits,
+            .wakeups = stats.wakeups,
+            .batches = stats.batches,
+            .delivered = stats.delivered,
+            .admit_ns = stats.admit_ns,
+            .admit_slow = stats.admit_slow,
+            .pop_ns = stats.pop_ns,
+            .pop_count = stats.pop_count,
+        };
+    }
+
     // 处理屏障：返回时工作线程已把本次调用前入队的消息交给 sink（排队期间被
     // OverrunOldest 覆盖或 DiscardNew 丢弃的除外），并对各 sink 调用过 flush。
     // 它不是送达或持久化确认：sink 写入失败只上报，普通文件流的 flush 也不做 fsync；
@@ -98,14 +133,14 @@ public:
     auto flush() -> void {
         auto request = queue_.arm_barrier();
         switch (request.next) {
-            case detail::barrier_request::kind::satisfied:
+            case detail::BarrierRequest::Kind::satisfied:
                 return;  // 目标之内没有新消息，sink 也已经是 flush 过的状态
-            case detail::barrier_request::kind::worker_gone:
+            case detail::BarrierRequest::Kind::worker_gone:
                 // 工作线程已退出，没人会把 sink flush 到目标：调用线程自己来。
                 // 同一 sink 的并发 flush 由 AnySink 的 output_mutex_ 串行化。
                 flush_sinks();
                 return;
-            case detail::barrier_request::kind::wait:
+            case detail::BarrierRequest::Kind::wait:
                 queue_.await_barrier(request.target);
                 return;
         }
@@ -133,28 +168,37 @@ public:
     }
 
 private:
-    // 一次入队的结果。三种丢失互斥，共用「为什么丢 + 丢的是哪条」，
+    // 一次入队的结果。三种丢失互斥，共用「为什么丢 + 丢了哪些」，
     // 上报因此收在一次调用里，log() 尾部不再三个 if 并列。
+    // 用列表是因为 OverrunOldest 在重试期间可能连续驱逐多条，每条都要各自上报。
     struct EnqueueOutcome {
         enum class Loss { None, Overrun, Discarded, Rejected };
 
         Loss loss = Loss::None;
-        std::string lost;  // 丢失条目的文本快照；入队成功时为空
+        // 与 detail::Admission 同形：第一条走 optional（不分配），多条才用 vector。
+        std::optional<std::string> first_lost;
+        std::vector<std::string> extra_lost;
 
         // 队列给出的后果 → 上报口径。丢失条目的文本由队列从 OwnedMessage 移出，
         // 这里不再碰 Message：入队这一支已经把消息搬走了。
-        static auto from(detail::admission admitted) -> EnqueueOutcome {
+        static auto from(detail::Admission admitted) -> EnqueueOutcome {
+            auto outcome = EnqueueOutcome{};
             switch (admitted.result) {
-                case detail::admission::outcome::overran:
-                    return EnqueueOutcome{Loss::Overrun, std::move(admitted.lost)};
-                case detail::admission::outcome::discarded:
-                    return EnqueueOutcome{Loss::Discarded, std::move(admitted.lost)};
-                case detail::admission::outcome::rejected:
-                    return EnqueueOutcome{Loss::Rejected, std::move(admitted.lost)};
-                case detail::admission::outcome::enqueued:
+                case detail::Admission::Outcome::overran:
+                    outcome.loss = Loss::Overrun;
                     break;
+                case detail::Admission::Outcome::discarded:
+                    outcome.loss = Loss::Discarded;
+                    break;
+                case detail::Admission::Outcome::rejected:
+                    outcome.loss = Loss::Rejected;
+                    break;
+                case detail::Admission::Outcome::enqueued:
+                    return outcome;  // 入队成功：没有要上报的
             }
-            return EnqueueOutcome{};  // 入队成功：没有要上报的
+            outcome.first_lost = std::move(admitted.first_lost);
+            outcome.extra_lost = std::move(admitted.extra_lost);
+            return outcome;
         }
 
         // 每次丢失都上报：spec 的通知面只有 err_handler，靠默认 handler 的限频
@@ -163,18 +207,23 @@ private:
             if (loss == Loss::None || !handler) {
                 return;
             }
-            ylog_detail_errors::safe_err_handler(handler, describe());
+            if (first_lost) {
+                ylog_detail_errors::safe_err_handler(handler, describe(*first_lost));
+            }
+            for (const auto& text : extra_lost) {
+                ylog_detail_errors::safe_err_handler(handler, describe(text));
+            }
         }
 
     private:
-        auto describe() const -> std::string {
+        auto describe(const std::string& text) const -> std::string {
             switch (loss) {
                 case Loss::Overrun:
-                    return std::format("溢出：覆盖最旧消息 {}（策略 OverrunOldest）", lost);
+                    return std::format("溢出：覆盖最旧消息 {}（策略 OverrunOldest）", text);
                 case Loss::Discarded:
-                    return std::format("溢出：丢弃新消息 {}（策略 DiscardNew）", lost);
+                    return std::format("溢出：丢弃新消息 {}（策略 DiscardNew）", text);
                 case Loss::Rejected:
-                    return std::format("组件已停止，丢弃消息 {}", lost);
+                    return std::format("组件已停止，丢弃消息 {}", text);
                 case Loss::None:
                     break;
             }
@@ -190,24 +239,24 @@ private:
         }
         switch (policy) {
             case OverflowPolicy::Block:
-                return detail::QueueBarrier(capacity, detail::admission_policy::block);
+                return detail::QueueBarrier(capacity, detail::AdmissionPolicy::block);
             case OverflowPolicy::OverrunOldest:
-                return detail::QueueBarrier(capacity, detail::admission_policy::overrun_oldest);
+                return detail::QueueBarrier(capacity, detail::AdmissionPolicy::overrun_oldest);
             case OverflowPolicy::DiscardNew:
-                return detail::QueueBarrier(capacity, detail::admission_policy::discard_new);
+                return detail::QueueBarrier(capacity, detail::AdmissionPolicy::discard_new);
         }
         ylog_detail_errors::fail_config<std::invalid_argument>("未知的 overflow_policy");
-        return detail::QueueBarrier(capacity, detail::admission_policy::block);  // 不可达
+        return detail::QueueBarrier(capacity, detail::AdmissionPolicy::block);  // 不可达
     }
 
     // 内部策略的公开拼写：组件不保留第二份配置，accessor 从这里翻译回去。
-    static auto public_policy(detail::admission_policy policy) -> OverflowPolicy {
+    static auto public_policy(detail::AdmissionPolicy policy) -> OverflowPolicy {
         switch (policy) {
-            case detail::admission_policy::block:
+            case detail::AdmissionPolicy::block:
                 return OverflowPolicy::Block;
-            case detail::admission_policy::overrun_oldest:
+            case detail::AdmissionPolicy::overrun_oldest:
                 return OverflowPolicy::OverrunOldest;
-            case detail::admission_policy::discard_new:
+            case detail::AdmissionPolicy::discard_new:
                 return OverflowPolicy::DiscardNew;
         }
         return OverflowPolicy::Block;  // 不可达：策略来自构造期校验过的配置
@@ -234,26 +283,26 @@ private:
             [this](std::string_view why) { report(std::format("sink flush 失败：{}", why)); });
     }
 
-    // 工作线程：整批取出、逐条投递，再一次性回报进度。投递与落盘都在队列锁外，
-    // 「排空到哪一条为止」不再由这里判断——停止时队列先给完剩余的批，最后才给 finished。
-    auto run(std::stop_token token) -> void {
+    // 工作线程：整批取出、逐条投递，再由下一次 next_work 在锁内结算进度。
+    // 投递与落盘都在队列锁外，「排空到哪一条为止」不再由这里判断——停止时队列先给完
+    // 剩余的批，最后才给 finished。
+    auto run() -> void {
         auto batch = std::vector<detail::OwnedMessage>{};
         batch.reserve(detail::QueueBarrier::max_batch);
         for (;;) {
             batch.clear();  // 上一批的消息在锁外销毁
-            auto step = queue_.next_work(token, batch);
+            auto step = queue_.next_work(batch);
             switch (step.next) {
-                case detail::work::kind::deliver:
+                case detail::Work::Kind::deliver:
                     for (auto& owned : batch) {
                         write_to_sinks(owned.view());
                     }
-                    queue_.note_delivered(step.last_sequence);
                     break;
-                case detail::work::kind::flush:
+                case detail::Work::Kind::flush:
                     flush_sinks();
                     queue_.note_flushed(step.target);
                     break;
-                case detail::work::kind::finished:
+                case detail::Work::Kind::finished:
                     return;
             }
         }

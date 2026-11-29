@@ -23,7 +23,9 @@ namespace {
 constexpr auto bench_directory = "bench_logs";
 constexpr auto rotating_size = std::size_t{30 * 1024 * 1024};
 constexpr auto rotating_files = std::size_t{5};
-constexpr auto async_queue_capacity = std::size_t{1024 * 1024};
+// 无锁环把 queue_capacity 变成真实的槽位预留（单槽约 224 字节，ADR-0014），
+// 因此这里不再用 1M：65536 槽约 14 MB，仍然远大于「消费者快于生产者」时的水位。
+constexpr auto async_queue_capacity = std::size_t{64 * 1024};
 
 // 约 500 字节的长消息：量格式化与拷贝成本。
 constexpr auto long_message = std::string_view{

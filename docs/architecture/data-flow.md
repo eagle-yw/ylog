@@ -76,37 +76,43 @@ sequenceDiagram
         A->>A: Message(level, name, loc, {})<br/>捕获 timestamp 与 thread_id
         A->>A: reached_flush = level >= flush_level()
         A->>Q: admit(OwnedMessage(header, text), reached_flush)
-        Q->>Q: lock mutex_
-        alt stopping_
+        Q->>Q: inflight_++（seq_cst）
+        alt stopping_ 已置位
             Q->>Q: outcome = rejected<br/>take_text()
         else 未停止，按溢出策略处理
             alt Block
-                Q->>Q: cv_space_.wait(stopping_ 或 size < capacity)
-                alt 等待期间收到停止
-                    Q->>Q: outcome = rejected<br/>take_text()
-                else 获得空位
-                    Q->>Q: push_locked(seq++)
+                Q->>Q: try_push（无锁环 CAS，位置即序号）
+                alt 环满
+                    Q->>Q: 进屏障锁，cv_space_.wait(stopping_ 或 reserved < capacity)
+                    alt 等待期间收到停止
+                        Q->>Q: outcome = rejected<br/>take_text()
+                    else 获得空位
+                        Q->>Q: 重试 try_push
+                    end
                 end
             else OverrunOldest
-                opt 队列已满
-                    Q->>Q: evict_oldest_locked() → lost
+                alt 环满
+                    Q->>Q: try_pop() 摘掉最旧一条 → lost（重试期间可能摘多条，逐条记录）
                 end
-                Q->>Q: push_locked(seq++)
+                Q->>Q: 重试 try_push
             else DiscardNew
-                alt 队列已满
+                alt 环满
                     Q->>Q: outcome = discarded<br/>take_text()
                 else 有空位
-                    Q->>Q: push_locked(seq++)
+                    Q->>Q: try_push
                 end
             end
             opt 入队成功且 flush_on_arrival
-                Q->>Q: flush_target_ = max(flush_target_, seq + 1)
+                Q->>Q: 屏障锁内登记 flush_target_ = position + 1
             end
         end
-        Q->>Q: unlock
+        Q->>Q: inflight_--（seq_cst）；最后一个在途且已停机会唤醒工作线程
+        opt 入队成功且工作线程正在睡（worker_waiting_）
+            Q->>Q: 屏障锁内 notify_one（锁内通知，避免丢唤醒）
+        end
         Q-->>A: admission{result, lost}
         opt 本次有丢弃 / 覆盖 / 拒绝
-            A->>A: EnqueueOutcome.report(err_handler_)<br/>在锁外调用
+            A->>A: EnqueueOutcome.report(err_handler_)<br/>在锁外调用，逐条上报
         end
         A-->>C: 返回，不等待落盘
     end
@@ -114,15 +120,20 @@ sequenceDiagram
 
 关键点：
 
-- 队列中只有消息，flush 请求不占槽位，长度严格受 `queue_capacity` 约束。
+- 队列是有界无锁环（ADR-0014）：入队/出队各自 CAS 一个单调递增的位置计数器，位置本身
+  就是消息序号；入队快路径不取任何互斥量，屏障锁只在「每批一次」「每次 flush」
+  「满队列等待」「停机」时出现。
+- 队列中只有消息，flush 请求不占槽位，长度严格受 `queue_capacity` 约束。该容量同时是
+  **预留内存**（约 `224 字节 × queue_capacity`，默认 8192 约 1.8 MB）。
 - `Block` 的生产者等待空位时也会被停止请求唤醒，转为 `rejected`，避免排空期间永远等不到
   空位。
 - 每次丢失都上报，输出量由默认 `ErrorHandler` 的限频控制，而不是在入队路径里静默后续丢失。
+  `OverrunOldest` 在多生产者下重试期间可能连续驱逐多条，每条都各自上报。
 
 ## 3. 异步日志：工作线程投递
 
-工作线程每轮只做一次调度判定：该投递、该落盘、还是该退出。锁内只搬队列，sink I/O 与
-上报都在锁外。
+工作线程每轮只做一次调度判定：该投递、该落盘、还是该退出。屏障锁内只结算水位与边界，
+取批、sink I/O 与上报都在锁外（无锁环，ADR-0014）。
 
 ```mermaid
 sequenceDiagram
@@ -133,7 +144,7 @@ sequenceDiagram
     participant K as 底层 Sink
 
     loop 直到 finished
-        W->>Q: next_work(token, batch)
+        W->>Q: next_work(batch)
         Q->>Q: cv_ready_.wait<br/>队列非空 或 有未结算屏障目标
         alt 屏障目标之内已全部写出
             Q-->>W: flush(target)
@@ -141,15 +152,13 @@ sequenceDiagram
             S->>K: 逐 sink flush
             W->>Q: note_flushed(target)
         else 队列非空
-            Q->>Q: 按连续序号取 min(size, 64, 目标内剩余) 条到 batch
-            Q-->>W: deliver(last_sequence)
-            loop batch 内每条消息
-                W->>S: write_to_sinks(owned.view())
-                S->>K: AnySink::write(...)
-            end
-            W->>Q: note_delivered(last_sequence)
+            Q->>Q: 锁外 try_pop，上限 = min(64, 边界 - 队首位置)
+            Q-->>W: deliver(batch)
+            W->>S: 逐条 write_to_sinks(owned.view())
+            W->>Q: 下一轮入口结算 pending_delivered_
         else 队列空且无待结算目标
             Q-->>W: finished
+            Q->>Q: 先等 inflight_ 归零（停机时才走）
             Q->>Q: worker_finished_ = true
             Q->>W: notify_all
         end
@@ -178,7 +187,7 @@ sequenceDiagram
     participant S as SinkSet
 
     C->>Q: arm_barrier()
-    Q->>Q: target = next_sequence_
+    Q->>Q: target = enqueue_pos_（位置即序号）
     alt worker_finished_
         Q-->>C: worker_gone
         C->>S: flush_sinks()<br/>调用线程直接落盘
@@ -200,9 +209,9 @@ sequenceDiagram
                 W->>Q: note_flushed(boundary)<br/>flushed = max(...)
                 Q->>C: cv_flushed_.notify_all()
             else 队列非空
-                Q-->>W: deliver(batch, last_sequence)
+                Q-->>W: deliver(batch)
                 W->>S: write_to_sinks(...)
-                W->>Q: note_delivered(last_sequence)
+                W->>Q: 下一轮入口结算 pending_delivered_
             end
         end
         C-->>C: 屏障满足，返回
@@ -234,11 +243,10 @@ sequenceDiagram
     Q->>Q: stopping_ = true（持锁）
     Q->>W: cv_ready_.notify_all()
     Q->>C: cv_space_.notify_all()<br/>Block 生产者改走 rejected
-    A->>W: request_stop()
     A->>A: lock join_mutex_
     A->>W: join()
     loop 直到队列排空且屏障结清
-        W->>Q: next_work(stop_token)
+        W->>Q: next_work(batch)
         alt 有未结算屏障目标且已写出
             Q-->>W: flush(target)
             W->>S: flush_sinks()
@@ -246,8 +254,8 @@ sequenceDiagram
         else 队列非空
             Q-->>W: deliver(batch)
             W->>S: 逐条 write_to_sinks()
-            W->>Q: note_delivered(...)
-        else 队列空且无待结算
+            W->>Q: 下一轮入口结算 pending_delivered_
+        else 队列空、无待结算、且 inflight_ 归零
             Q-->>W: finished
             Q->>Q: worker_finished_ = true
             Q->>C: notify_all<br/>唤醒 space / flushed / ready 等待者

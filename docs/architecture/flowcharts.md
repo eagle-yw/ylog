@@ -65,62 +65,73 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["admit(message, flush_on_arrival)"] --> B{"stopping_ ?"}
+    A["admit(message, flush_on_arrival)"] --> A0["inflight_++（seq_cst）"]
+    A0 --> B{"stopping_ ?"}
     B -- "是" --> R1["outcome = rejected<br/>take_text()"]
     B -- "否" --> C{"overflow_policy"}
 
-    C -- "Block" --> D{"队列有空位?"}
-    D -- "是" --> PUSH["push_locked：分配序号 seq++"]
-    D -- "否" --> E["cv_space_.wait<br/>等待 stopping_ 或空位"]
+    C -- "Block" --> D{"try_push 成功?"}
+    D -- "是" --> PUSH["已发布：位置即序号"]
+    D -- "否" --> E["进屏障锁<br/>cv_space_.wait(stopping_ 或 reserved < capacity)"]
     E --> F{"stopping_ ?"}
     F -- "是" --> R1
     F -- "否" --> D
 
-    C -- "OverrunOldest" --> G{"队列已满?"}
-    G -- "否" --> PUSH
-    G -- "是" --> H["evict_oldest_locked<br/>outcome = overran<br/>lost = 被覆盖文本"]
-    H --> PUSH
+    C -- "OverrunOldest" --> G{"try_push 成功?"}
+    G -- "是" --> PUSH
+    G -- "否" --> H["try_pop 摘掉最旧一条<br/>outcome = overran<br/>lost 逐条记录"]
+    H --> G
 
-    C -- "DiscardNew" --> I{"队列已满?"}
-    I -- "否" --> PUSH
-    I -- "是" --> R2["outcome = discarded<br/>take_text()"]
+    C -- "DiscardNew" --> I{"try_push 成功?"}
+    I -- "是" --> PUSH
+    I -- "否" --> R2["outcome = discarded<br/>take_text()"]
 
     PUSH --> J{"flush_on_arrival?"}
-    J -- "是" --> K["flush_target_ = max(flush_target_, seq + 1)"]
-    J -- "否" --> L["解锁"]
+    J -- "是" --> K["屏障锁内登记 flush_target_ = position + 1"]
+    J -- "否" --> L["inflight_--（seq_cst）"]
     K --> L
-    L --> M["notify worker"]
-    M --> N["返回 admission"]
+    L --> L0{"最后一个在途且已停机?"}
+    L0 -- "是" --> L1["屏障锁内 notify_all<br/>叫醒等 inflight_ 归零的工作线程"]
+    L0 -- "否" --> M{"worker_waiting_ ?"}
+    L1 --> M
+    M -- "是" --> M1["屏障锁内 notify_one<br/>（锁内通知，避免丢唤醒）"]
+    M -- "否" --> N["返回 admission"]
+    M1 --> N
+    M1 --> N
     R1 --> N
     R2 --> N
     N --> P{"result == enqueued ?"}
     P -- "是" --> Q["返回，无上报"]
-    P -- "否" --> O["AsyncLogger 在锁外上报 lost"]
+    P -- "否" --> O["AsyncLogger 在锁外逐条上报 lost"]
 ```
 
 ## 4. 工作线程调度
 
 ```mermaid
 flowchart TD
-    A["next_work(token, batch)"] --> B["lock mutex_"]
-    B --> C["cv_ready_.wait<br/>队列非空 或 有未结算屏障目标"]
-    C --> D{"最早的待结算边界<br/>(flush_requests_ 最早项 / flush_target_)<br/>processed_sequence_ >= 边界?"}
-    D -- "是" --> E["unlock<br/>返回 flush(boundary)"]
-    D -- "否" --> F{"队列非空?"}
-    F -- "是" --> G["count = min(size, 64, 边界 - 队首序号)"]
-    G --> H["取 count 条到 batch<br/>记录 last_sequence"]
-    H --> I["unlock<br/>notify 空间<br/>返回 deliver"]
-    F -- "否" --> J{"stop_requested?"}
-    J -- "否" --> C
-    J -- "是" --> K["worker_finished_ = true"]
-    K --> L["unlock<br/>notify_all<br/>返回 finished"]
+    A["next_work(batch)"] --> B["屏障锁：结算上一批水位<br/>算最早待结算边界"]
+    B --> C{"processed_sequence_ >= 边界?"}
+    C -- "是" --> E["返回 flush(boundary)"]
+    C -- "否" --> D["锁外 try_pop 一批<br/>上限 = min(64, 边界 - 队首位置)"]
+    D --> F{"取到消息?"}
+    F -- "是" --> G["屏障锁：登记 pending_delivered_<br/>积压低水位时 notify 生产者"]
+    G --> I["返回 deliver"]
+    F -- "否" --> J{"stopping_ ?"}
+    J -- "是" --> K["等 inflight_ 归零"]
+    K --> L{"环为空?"}
+    L -- "否" --> B
+    L -- "是" --> L0{"仍残留 flush 目标?"}
+    L0 -- "是" --> B
+    L0 -- "否" --> M["worker_finished_ = true<br/>notify_all<br/>返回 finished"]
+    J -- "否" --> N["置 worker_waiting_<br/>cv_ready_.wait(可读 或 flush 目标 或 stopping_)"]
+    N --> B
 ```
 
 ## 5. Flush 与 flush_on
 
 ```mermaid
 flowchart TD
-    A["flush()"] --> B["arm_barrier：target = next_sequence_"]
+    A["flush()"] --> B["arm_barrier：target = enqueue_pos_"]
     B --> C{"worker_finished_ ?"}
     C -- "是" --> D["worker_gone<br/>调用线程直接 flush_sinks()"]
     C -- "否" --> E{"flushed_sequence_ >= target ?"}

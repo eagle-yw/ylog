@@ -1071,7 +1071,7 @@ TEST(AsyncLoggerTest, EarlyExplicitFlushReturnsBeforeLaterBlockedWrite) {
 
     logger.info({}, "a");  // seq 0，worker 会停在它的 write 上
     auto a_entered = state->entered_a.try_acquire_for(std::chrono::milliseconds(1000));
-    logger.info({}, "b");  // seq 1；此时 next_sequence_ == 2
+    logger.info({}, "b");  // 位置 1；此时 enqueue_pos_ == 2
 
     auto early_done = std::counting_semaphore<64>{0};
     auto early = std::jthread([&logger, &early_done] {
@@ -1125,3 +1125,192 @@ TEST(AsyncLoggerTest, EarlyExplicitFlushReturnsBeforeLaterBlockedWrite) {
     EXPECT_TRUE(early_returned) << "早期 flush() 没有在目标 2 结清后返回";
     EXPECT_FALSE(late_returned_while_blocked) << "目标 3 在 c 写入完成前就返回了";
 }
+
+// 容量不必是 2 的幂：无锁环的槽位下标用取模，注释里承诺过任意正整数。
+TEST(AsyncLoggerTest, AcceptsNonPowerOfTwoCapacity) {
+    auto state = std::make_shared<AsyncRecordingSink::State>();
+    auto view = AsyncRecordingSink{state};
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "async-cap-3",
+        .queue_capacity = 3,
+        .sinks = ylog::make_sinks(ylog::AnySink{view, "%v"})});
+
+    EXPECT_EQ(logger.queue_capacity(), 3u);
+    EXPECT_EQ(logger.overflow_policy(), ylog::OverflowPolicy::Block);
+
+    for (auto i = 0; i < 100; ++i) {
+        logger.info({}, "c3-{}", i);
+    }
+    logger.flush();
+    logger.stop();
+
+    EXPECT_EQ(view.snapshot().size(), 100u) << "容量 3 时丢了消息";
+}
+
+// OverrunOldest 的账必须平：每条被接受的消息要么写出、要么被覆盖并上报一次。
+// 多生产者下重试期间可能一轮驱逐多条，这条用例专门盯「逐条上报」是否成立。
+TEST(AsyncLoggerTest, OverrunOldestReportsEveryDroppedMessage) {
+    auto state = std::make_shared<AsyncRecordingSink::State>();
+    auto view = AsyncRecordingSink{state};
+    auto reports = ErrorReports{std::make_shared<ErrorReports::State>()};
+
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "async-overrun-accounting",
+        .queue_capacity = 1,
+        .overflow_policy = ylog::OverflowPolicy::OverrunOldest,
+        .err_handler = reports.handler(),
+        .sinks = ylog::make_sinks(ylog::AnySink{view, "%v"}),
+    });
+
+    constexpr auto producer_count = 4;
+    constexpr auto per_producer = 500;
+    auto producers = std::vector<std::jthread>{};
+    for (auto producer = 0; producer < producer_count; ++producer) {
+        producers.emplace_back([&logger, producer] {
+            for (auto index = 0; index < per_producer; ++index) {
+                logger.info({}, "p{}-{}", producer, index);
+            }
+        });
+    }
+    for (auto& producer : producers) {
+        producer.join();
+    }
+    logger.flush();
+    logger.stop();
+
+    auto normalize = [](std::string text) -> std::string {
+        constexpr auto prefix = std::string_view{"溢出：覆盖最旧消息 "};
+        constexpr auto suffix = std::string_view{"（策略 OverrunOldest）"};
+        if (text.starts_with(prefix)) {
+            text.erase(0, prefix.size());
+        }
+        if (text.ends_with(suffix)) {
+            text.erase(text.size() - suffix.size());
+        }
+        while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+            text.pop_back();
+        }
+        return text;
+    };
+
+    auto seen = std::unordered_set<std::string>{};
+    for (auto line : view.snapshot()) {
+        EXPECT_TRUE(seen.insert(normalize(std::move(line))).second) << "同一条消息写了两遍";
+    }
+    for (const auto& report : reports.snapshot()) {
+        EXPECT_TRUE(seen.insert(normalize(report)).second)
+            << "同一条消息被上报两次或已写出却又上报：" << report;
+    }
+    EXPECT_EQ(seen.size(), static_cast<std::size_t>(producer_count) * per_producer)
+        << "写出 + 上报不等于准入条数：有消息被覆盖后没有上报";
+}
+
+// flush() 与 stop() 并发时，flush() 必须在工作线程退出前拿到结算，不得永久阻塞。
+TEST(AsyncLoggerTest, FlushRacingWithStopReturns) {
+    auto gate = SinkGate{};
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "async-flush-stop-race",
+        .queue_capacity = 16,
+        .sinks = ylog::make_sinks(ylog::AnySink{BlockingSink{&gate}, "%v"})});
+
+    logger.info({}, "held");
+    ASSERT_TRUE(gate.entered.try_acquire_for(std::chrono::milliseconds{1000}))
+        << "工作线程没有进入 write";
+    logger.info({}, "queued");
+
+    auto flushed = std::binary_semaphore{0};
+    auto flusher = std::jthread([&logger, &flushed] {
+        logger.flush();
+        flushed.release();
+    });
+    auto stopper = std::jthread([&logger] { logger.stop(); });
+
+    // 放行 worker：它先排空队列、结清这次 flush，再收尾退出。
+    gate.release.release(8);
+
+    EXPECT_TRUE(flushed.try_acquire_for(std::chrono::seconds{2}))
+        << "flush() 与 stop() 并发时被永久阻塞";
+    stopper.join();
+    flusher.join();
+}
+
+// 交接诊断计数：只在 YLOG_ASYNC_DIAGNOSTICS 构建里累加，默认构建全部保持 0。
+// 它不是稳定接口，只用来给「交接税」改进提供可重复的判据（见 ADR-0014）。
+#if defined(YLOG_ASYNC_DIAGNOSTICS)
+TEST(AsyncLoggerTest, DiagnosticsCountQueueHandoffs) {
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "async-diag",
+        .sinks = ylog::make_sinks(ylog::AnySink{ylog::NullSink{}, "%v"}),
+    });
+
+    constexpr auto messages = std::uint64_t{200};
+    for (auto i = std::uint64_t{0}; i < messages; ++i) {
+        logger.info({}, "diag {}", i);
+    }
+    logger.flush();
+    logger.stop();
+
+    auto stats = logger.diagnostics();
+    EXPECT_EQ(stats.admits, messages);
+    EXPECT_EQ(stats.delivered, messages);
+    EXPECT_GT(stats.batches, std::uint64_t{0});
+    // 唤醒只发生在工作线程真的在等时，因此必然不多于准入次数；「一次睡眠最多一次」
+    // 由 WakesTheWorkerAtMostOncePerSleep 用闸门确定性地验证。
+    EXPECT_LE(stats.wakeups, stats.admits);
+    EXPECT_GT(stats.pop_count, std::uint64_t{0});
+    EXPECT_GT(stats.admit_ns, std::uint64_t{0});
+    EXPECT_GT(stats.pop_ns, std::uint64_t{0});
+}
+
+// 工作线程被 sink 钉住期间，后续入队都不应再产生唤醒：一次睡眠周期最多一次通知。
+// 用诊断计数观察，因为这条性质在外部行为上不可见。
+TEST(AsyncLoggerTest, WakesTheWorkerAtMostOncePerSleep) {
+    auto gate = SinkGate{};
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "async-wake-once",
+        .sinks = ylog::make_sinks(ylog::AnySink{BlockingSink{&gate}, "%v"}),
+    });
+
+    constexpr auto queued = std::uint64_t{40};
+
+    // 第一条把工作线程钉在 write 上；此后它不会再回到就绪等待。
+    logger.info({}, "first");
+    ASSERT_TRUE(gate.entered.try_acquire_for(std::chrono::milliseconds{2000}))
+        << "工作线程没有进入 write";
+
+    for (auto i = std::uint64_t{1}; i < queued; ++i) {
+        logger.info({}, "rest {}", i);
+    }
+
+    // 放行全部写入；工作线程排空后回到等待，此时 flush / stop 的唤醒不计入 admit 计数。
+    gate.release.release(static_cast<std::ptrdiff_t>(queued));
+    logger.flush();
+    logger.stop();
+
+    auto stats = logger.diagnostics();
+    EXPECT_EQ(stats.admits, queued);
+    EXPECT_EQ(stats.delivered, queued);
+    EXPECT_LE(stats.wakeups, std::uint64_t{1});
+}
+#else
+TEST(AsyncLoggerTest, DiagnosticsAreCompiledOutWithoutTheBuildOption) {
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "async-diag-off",
+        .sinks = ylog::make_sinks(ylog::AnySink{ylog::NullSink{}, "%v"}),
+    });
+
+    for (auto i = 0; i < 8; ++i) {
+        logger.info({}, "diag {}", i);
+    }
+    logger.flush();
+    logger.stop();
+
+    auto stats = logger.diagnostics();
+    EXPECT_EQ(stats.admits, std::uint64_t{0});
+    EXPECT_EQ(stats.delivered, std::uint64_t{0});
+    EXPECT_EQ(stats.wakeups, std::uint64_t{0});
+    EXPECT_EQ(stats.admit_ns, std::uint64_t{0});
+    EXPECT_EQ(stats.pop_ns, std::uint64_t{0});
+    EXPECT_EQ(stats.pop_count, std::uint64_t{0});
+}
+#endif
