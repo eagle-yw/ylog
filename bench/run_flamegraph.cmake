@@ -1,5 +1,7 @@
 # ctest 驱动：先跑 bench_profile 产出折叠栈，再调用 flamegraph.py 渲染 SVG。
-# 参数由 bench/CMakeLists.txt 的 add_test 传入；PROFILE_CLOCK=cpu|wall 选择采样时钟。
+# 参数由 bench/CMakeLists.txt 的 add_test 传入：
+#   PROFILE_CLOCK=cpu|wall      选择采样时钟
+#   PROFILE_WORKLOAD=async|sync 选择工作负载（缺省 async，兼容旧调用）
 
 foreach(required PROFILE_EXECUTABLE PYTHON_EXECUTABLE RENDERER OUTPUT_DIR)
     if(NOT DEFINED ${required} OR "${${required}}" STREQUAL "")
@@ -7,17 +9,32 @@ foreach(required PROFILE_EXECUTABLE PYTHON_EXECUTABLE RENDERER OUTPUT_DIR)
     endif()
 endforeach()
 
+set(profile_args)
+
 if(DEFINED PROFILE_CLOCK AND PROFILE_CLOCK STREQUAL "wall")
-    set(profile_args --wall)
-    set(stem "flamegraph-wall")
-    set(chart_title "Ylog 墙钟耗时分布 · 每线程独立采样")
+    list(APPEND profile_args --wall)
+    set(clock_stem "-wall")
+    set(clock_label "墙钟")
+    set(clock_note " · 每线程独立采样")
     set(metric "墙钟样本")
 else()
-    set(profile_args)
-    set(stem "flamegraph")
-    set(chart_title "Ylog CPU 耗时分布 · 进程级近似，线程根/阻塞帧不可当精确归属")
+    set(clock_stem "")
+    set(clock_label "CPU")
+    set(clock_note " · 进程级近似，线程根/阻塞帧不可当精确归属")
     set(metric "CPU 样本")
 endif()
+
+if(DEFINED PROFILE_WORKLOAD AND PROFILE_WORKLOAD STREQUAL "sync")
+    list(APPEND profile_args --sync)
+    set(workload_stem "-sync")
+    set(workload_label "同步文件路径")
+else()
+    set(workload_stem "")
+    set(workload_label "异步路径")
+endif()
+
+set(stem "flamegraph${clock_stem}${workload_stem}")
+set(chart_title "Ylog ${clock_label}耗时分布 · ${workload_label}${clock_note}")
 
 file(MAKE_DIRECTORY "${OUTPUT_DIR}")
 set(folded "${OUTPUT_DIR}/${stem}.folded")
