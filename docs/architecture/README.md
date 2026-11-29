@@ -61,6 +61,7 @@ flowchart TB
     subgraph Support["内部支撑（实现分区，不导出）"]
         ERR["ylog:detail.errors<br/>fail_config / guard_call / failure_latch"]
         PLATFORM["ylog:detail.platform<br/>thread_id / pid / isatty / utc offset"]
+        TARGET["ylog:sink.file.target<br/>路径 / 流 / 轮转顺序 / 重试"]
         LIFE["ylog:sink.file.lifecycle<br/>父目录 / 流打开 / 失败文案"]
     end
 
@@ -103,6 +104,10 @@ flowchart TB
     FMT --> ERR
     FMT --> PLATFORM
     MSG --> PLATFORM
+    FILE --> TARGET
+    ROT --> TARGET
+    DAILY --> TARGET
+    TARGET --> LIFE
 ```
 
 要点：
@@ -111,8 +116,9 @@ flowchart TB
   异步入队。基类位于实现分区 `ylog:logger.base`，不向模块外导出。
 - 每个 `AnySink` 持有独立 `Formatter` 克隆，因此同一个 logger 的不同 sink 可以有不同
   pattern，互不影响。
-- 文件类 sink 共用 `ylog:sink.file.lifecycle`，但轮转触发条件、命名和保留策略仍留在各自
-  sink 内。
+- 文件类 sink 共用 `ylog:sink.file.target`（流生命周期、轮转顺序、失败策略与重试）与
+  `ylog:sink.file.lifecycle`（父目录、打开与失败文案）；轮转触发条件、命名和保留策略
+  仍由各自策略决定。
 
 ## 3. 模块依赖图
 

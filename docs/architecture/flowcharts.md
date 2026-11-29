@@ -234,7 +234,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["RotatingFileSink::write(line)"] --> B{"current_size_ + line.size() > max_size ?"}
+    A["file_target::write(line)"] --> B{"strategy.should_rotate<br/>current_size + line.size() > max_size ?"}
     B -- "是" --> C["flush 旧文件"]
     C --> D["close"]
     D --> E["index 从 max_files 递减到 1"]
@@ -247,18 +247,18 @@ flowchart TD
     I -- "否" --> K{"index 还有下一个?"}
     J --> K
     K -- "是" --> E
-    K -- "否" --> L["reopen(filename, truncate)<br/>current_size_ = 0"]
+    K -- "否" --> L["reopen(filename, truncate = !active_exists)<br/>成功后 on_opened 重置大小"]
     L --> M["write(line)"]
     B -- "否" --> M
     M --> N{"写成功?"}
-    N -- "是" --> O["current_size_ += line.size()"]
+    N -- "是" --> O["on_written：current_size += line.size()"]
     N -- "否" --> P["err_handler 上报<br/>不累加大小"]
 
-    Q["DailyFileSink::write(line)"] --> R{"now >= next_rotation_ ?"}
-    R -- "是" --> S["close<br/>切换 {stem}_{YYYY-MM-DD}{ext}<br/>reopen<br/>计算下一个 00:00"]
+    Q["file_target::write(line)"] --> R{"strategy.should_rotate<br/>now >= next_rotation ?"}
+    R -- "是" --> S["flush / close<br/>切到 {stem}_{YYYY-MM-DD}{ext}<br/>reopen 成功后 on_opened 提交边界"]
     R -- "否" --> T["write(line)"]
     S --> T
     T --> U{"写成功?"}
-    U -- "是" --> V["apply_retention_：<br/>created_files_ 超过 max_files 时删最旧"]
+    U -- "是" --> V["on_written → apply_retention：<br/>created_files 超过 max_files 时删最旧"]
     U -- "否" --> W["err_handler 上报"]
 ```

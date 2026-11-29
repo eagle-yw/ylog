@@ -359,75 +359,74 @@ sequenceDiagram
 
 ## 8. 大小轮转：RotatingFileSink
 
-大小轮转由 `AnySink` 在输出锁下调用。超阈值时先 flush 旧文件、关闭、逐级改名、重开截断，
-再写本条消息。
+大小轮转由 `AnySink` 在输出锁下调用。三个文件 sink 共用 `file_target`，轮转顺序固定为
+flush 旧文件 → close → 策略删备份/改名 → reopen；reopen 失败只上报，下一次写入会再次
+触发轮转。打开成功后才由策略重置大小，再写本条消息。
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant A as AnySink
     participant R as RotatingFileSink
+    participant T as file_target
     participant FS as file_stream
     participant OS as 文件系统
 
     A->>R: write(line)<br/>持有 output_mutex_
-    R->>R: current_size_ + line.size() > max_size ?
+    R->>T: write(line)
+    T->>R: strategy.should_rotate(line.size())
     opt 超过阈值
-        R->>FS: flush("flush before rotate")
-        R->>FS: close()
-        loop index = max_files 递减到 1
-            alt index == max_files
-                R->>OS: remove({stem}.{max_files}{ext})
-            end
-            R->>OS: exists(source)?
-            R->>OS: rename(source → {stem}.{index}{ext})
-        end
-        R->>FS: reopen(filename, truncate = true)
-        R->>R: current_size_ = 0
+        T->>FS: flush("flush before rotate") → close()
+        R->>OS: remove({stem}.{max_files}{ext})<br/>rename(source → {stem}.{index}{ext})
+        T->>FS: reopen(filename, truncate = !active_exists)
+        T->>R: strategy.on_opened：按是否截断重置 current_size
     end
-    R->>FS: write(line)
+    T->>FS: write(line)
     alt 写失败
-        FS-->>R: false + err_handler 上报
-        R-->>A: 返回，不累加大小
+        FS-->>T: false + err_handler 上报
+        T-->>R: 返回，不累加大小
     else 写成功
-        R->>R: current_size_ += line.size()
+        T->>R: strategy.on_written：current_size += line.size()
     end
 ```
 
 ## 9. 按日轮转：DailyFileSink
 
 按日边界由写入时的 `clock_()` 判定，到达本地下一个 00:00 时切换到 `{stem}_{YYYY-MM-DD}{ext}`。
-保留策略只清理本进程运行期间由该 sink 创建的文件。
+保留策略只清理本进程运行期间由该 sink 创建的文件。与大小轮转共用 `file_target`：
+reopen 成功后才由策略提交边界与创建列表；失败时保持旧状态，下一次写入再次尝试。
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant A as AnySink
     participant D as DailyFileSink
+    participant T as file_target
     participant FS as file_stream
     participant OS as 文件系统
-    participant CLK as clock_
+    participant CLK as clock
 
     A->>D: write(line)<br/>持有 output_mutex_
-    D->>CLK: now = clock_()
-    alt now >= next_rotation_
-        D->>FS: close()
-        D->>D: current_path_ = {stem}_{YYYY-MM-DD}{ext}
-        D->>OS: exists(current_path_)
-        D->>FS: reopen(current_path_)
-        D->>D: next_rotation_ = 本地下一个 00:00
-        opt 新文件
-            D->>D: created_files_.push_back(current_path_)
+    D->>T: write(line)
+    T->>D: strategy.should_rotate：now = clock()
+    alt now >= next_rotation
+        T->>FS: flush → close
+        D->>OS: exists(next_path)（prepare_rotation）
+        T->>FS: reopen(next_path, truncate_on_open)
+        alt reopen 成功
+            T->>D: strategy.on_opened：提交 next_rotation 与 created_files
+        else reopen 失败
+            T-->>D: 保持旧状态，下一次写入重试
         end
     end
-    D->>FS: write(line)
+    T->>FS: write(line)
     alt 写成功
-        D->>D: apply_retention_()
-        loop created_files_.size() > max_files
+        T->>D: strategy.on_written → apply_retention
+        loop created_files > max_files
             D->>OS: remove(最旧文件)
         end
     else 写失败
-        FS-->>D: false + err_handler 上报
+        FS-->>T: false + err_handler 上报
     end
 ```
 

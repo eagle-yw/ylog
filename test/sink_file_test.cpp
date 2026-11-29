@@ -15,11 +15,17 @@ TEST(FileSinkTest, RejectsEmptyFilenameAtConfiguration) {
     EXPECT_THROW({ auto sink = ylog::FileSink(ylog::FileConfig{}); }, std::invalid_argument);
 }
 
-TEST(FileSinkTest, RejectsUnopenablePathAtConfiguration) {
-    auto directory = temp_test_path("file-open-failure");
-    auto config = ylog::FileConfig{.filename = (directory / "app.log").string()};
+TEST(FileSinkTest, CreatesMissingParentDirectories) {
+    // 与轮转 / 按日共用 file_target 后，父目录由打开路径统一创建。
+    auto directory = temp_test_path("file-parent-created");
+    auto path = directory / "app.log";
 
-    EXPECT_THROW({ auto sink = ylog::FileSink(config); }, std::invalid_argument);
+    auto sink = ylog::FileSink(ylog::FileConfig{.filename = path.string()});
+    sink.write("created\n");
+    sink.flush();
+    EXPECT_EQ(read_all(path), "created\n");
+
+    std::filesystem::remove_all(directory);
 }
 
 TEST(FileSinkTest, AppendsByDefaultAndTruncatesOnRequest) {

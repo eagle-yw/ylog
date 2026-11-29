@@ -2,6 +2,8 @@ export module ylog:sink.file.rotating;
 
 import std;
 import :sink;
+import :sink.failure;
+import :sink.file.target;
 import :sink.file.lifecycle;
 import :detail.errors;
 
@@ -46,64 +48,37 @@ inline auto validate_rotating_config(RotatingFileConfig config) -> RotatingFileC
     return config;
 }
 
-}  // namespace detail
+// file target 的策略状态：大小是策略唯一的私有状态。
+struct rotating_state {
+    RotatingFileConfig config;
+    std::size_t current_size{0};
+};
 
-export class RotatingFileSink {
-public:
-    explicit RotatingFileSink(RotatingFileConfig config)
-        : config_(detail::validate_rotating_config(std::move(config))),
-          stream_(detail::file_stream::open(detail::rotating_sink_name,
-                                            config_.filename,
-                                            config_.truncate_on_open,
-                                            detail::fail_rotating_config,
-                                            config_.err_handler,
-                                            detail::failure_policy::every)),
-          current_size_(detail::file_size_or_zero(config_.filename)) {
-        if (config_.rotate_on_open && current_size_ > config_.max_size) {
-            rotate_();
-        }
+// 大小轮转：阈值按「当前大小 + 本行大小」判断；改名在旧流关闭之后进行。
+struct rotating_strategy {
+    rotating_state* state;
+
+    auto should_rotate(std::size_t incoming) const -> bool {
+        return state->current_size + incoming > state->config.max_size;
     }
 
-    RotatingFileSink(const RotatingFileSink&) = delete;
-    auto operator=(const RotatingFileSink&) -> RotatingFileSink& = delete;
-    RotatingFileSink(RotatingFileSink&&) noexcept = default;
-    auto operator=(RotatingFileSink&&) noexcept -> RotatingFileSink& = default;
-    ~RotatingFileSink() = default;
-
-    auto write(std::string_view line) -> void {
-        if (current_size_ + line.size() > config_.max_size) {
-            rotate_();
-        }
-        if (!stream_.write(line)) {
-            return;
-        }
-        current_size_ += line.size();
-    }
-
-    auto flush() -> void { stream_.flush(); }
-
-private:
-    auto rotate_() -> void {
-        stream_.flush("flush before rotate");
-        stream_.close();
-
+    auto prepare_rotation() -> rotation_plan {
+        auto& config = state->config;
         // max_files == 0：没有备份可留，主动截断活动文件是独立语义。
-        if (config_.max_files == 0) {
-            stream_.reopen(config_.filename, true, "reopen after rotate");
-            current_size_ = 0;
-            return;
+        if (config.max_files == 0) {
+            return {config.filename, true};
         }
 
-        for (std::size_t index = config_.max_files; index > 0; --index) {
-            auto source = index == 1 ? std::filesystem::path(config_.filename)
-                                     : detail::backup_path(config_.filename, index - 1);
-            auto target = detail::backup_path(config_.filename, index);
+        for (std::size_t index = config.max_files; index > 0; --index) {
+            auto source = index == 1 ? std::filesystem::path(config.filename)
+                                     : backup_path(config.filename, index - 1);
+            auto target = backup_path(config.filename, index);
             auto error = std::error_code{};
-            if (index == config_.max_files) {
+            if (index == config.max_files) {
                 std::filesystem::remove(target, error);
                 if (error) {
-                    detail::report_io_failure(detail::rotating_sink_name, config_.err_handler,
-                                              "remove oldest backup", target, error.message());
+                    report_io_failure(rotating_sink_name, config.err_handler,
+                                      "remove oldest backup", target, error.message());
                     error.clear();
                 }
             }
@@ -113,23 +88,79 @@ private:
             }
             std::filesystem::rename(source, target, error);
             if (error) {
-                detail::report_io_failure(detail::rotating_sink_name, config_.err_handler,
-                                          "rotate rename", target, error.message());
+                report_io_failure(rotating_sink_name, config.err_handler, "rotate rename", target,
+                                  error.message());
                 error.clear();
             }
         }
 
         // 活动文件改名失败时它仍在原位。用截断模式重开会清空这段没能轮转的历史日志，
         // 因此按它是否还在原位选择模式：还在就追加，已移走才从空文件写起。
-        auto active_exists = detail::path_exists(config_.filename);
-        stream_.reopen(config_.filename, !active_exists, "reopen after rotate");
-        current_size_ =
-            active_exists ? detail::file_size_or_zero(config_.filename) : std::size_t{0};
+        auto active_exists = path_exists(config.filename);
+        return {config.filename, !active_exists};
     }
 
-    RotatingFileConfig config_;
-    detail::file_stream stream_;
-    std::size_t current_size_{0};
+    auto on_opened(const rotation_plan& plan) -> void {
+        state->current_size =
+            plan.truncate_on_open ? 0 : file_size_or_zero(plan.next_path);
+    }
+
+    auto on_written(std::size_t bytes) -> void { state->current_size += bytes; }
+};
+
+inline auto make_rotating_state(RotatingFileConfig config) -> rotating_state {
+    auto state = rotating_state{};
+    state.config = validate_rotating_config(std::move(config));
+    return state;
+}
+
+}  // namespace detail
+
+export class RotatingFileSink {
+public:
+    explicit RotatingFileSink(RotatingFileConfig config)
+        : state_(detail::make_rotating_state(std::move(config))),
+          target_(detail::rotating_sink_name,
+                  state_.config.filename,
+                  state_.config.truncate_on_open,
+                  detail::fail_rotating_config,
+                  state_.config.err_handler,
+                  detail::failure_policy::every,
+                  detail::rotating_strategy{&state_}) {
+        // 大小在流打开之后测量：truncate_on_open 时旧内容已清空。
+        state_.current_size = detail::file_size_or_zero(state_.config.filename);
+        if (state_.config.rotate_on_open && state_.current_size > state_.config.max_size) {
+            target_.rotate_now();
+        }
+    }
+
+    RotatingFileSink(const RotatingFileSink&) = delete;
+    auto operator=(const RotatingFileSink&) -> RotatingFileSink& = delete;
+
+    // 策略里保存了 state_ 的地址，移动后必须重绑。
+    RotatingFileSink(RotatingFileSink&& other) noexcept
+        : state_(std::move(other.state_)),
+          target_(std::move(other.target_)) {
+        target_.strategy().state = &state_;
+    }
+
+    auto operator=(RotatingFileSink&& other) noexcept -> RotatingFileSink& {
+        if (this != &other) {
+            state_ = std::move(other.state_);
+            target_ = std::move(other.target_);
+            target_.strategy().state = &state_;
+        }
+        return *this;
+    }
+
+    ~RotatingFileSink() = default;
+
+    auto write(std::string_view line) -> void { target_.write(line); }
+    auto flush() -> void { target_.flush(); }
+
+private:
+    detail::rotating_state state_;
+    detail::file_target<detail::rotating_strategy> target_;
 };
 
 }  // namespace ylog
