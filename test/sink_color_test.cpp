@@ -58,7 +58,7 @@ TEST(AnySinkColorTest, AutomaticIsTreatedAsAcceptingColor) {
     auto out = std::string{};
     auto any =
         ylog::AnySink(AutomaticSink{&out}, std::make_unique<ylog::PatternFormatter>("%^%l%$"));
-    any.write(ylog::Message(ylog::Level::Error, "n", {}, "msg"));
+    any.write(ylog::Message(ylog::Level::Error, "n", {}, "msg", std::chrono::system_clock::now()));
 
     EXPECT_EQ(out, "\x1b[31mError\x1b[0m\n");
 }
@@ -85,7 +85,8 @@ TEST(AnySinkColorTest, MalformedRangeIsIgnored) {
         auto out = std::string{};
         auto any = ylog::AnySink(ColoringCaptureSink{&out, ylog::ColorMode::Always},
                                  std::make_unique<RangeFormatter>(range));
-        any.write(ylog::Message(ylog::Level::Info, "n", {}, "msg"));
+        any.write(
+            ylog::Message(ylog::Level::Info, "n", {}, "msg", std::chrono::system_clock::now()));
         EXPECT_EQ(out, "abcdef\n");
     }
 }

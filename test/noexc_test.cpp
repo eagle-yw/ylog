@@ -5,14 +5,15 @@
 
 import std;
 import ylog;
-import ylog_detail_errors;
+
+// 开关由 CMake 以 PUBLIC 宏传播；两者都必须在编译期确认，缺一个口径就与库不一致。
+#if !defined(YLOG_NO_EXCEPTIONS)
+#error "noexc_test 必须以 YLOG_NO_EXCEPTIONS 编译"
+#endif
 
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
 #error "noexc_test 必须以 -fno-exceptions 编译"
 #endif
-
-// 打开异常后配置失败走 throw，因此这里只能是编译期确认：开关确实生效。
-static_assert(!ylog_detail_errors::exceptions_enabled);
 
 namespace {
 
@@ -72,7 +73,8 @@ auto universal_sinks_behave() -> void {
 
     auto null_output =
         ylog::AnySink(ylog::NullSink{}, std::make_unique<ylog::PatternFormatter>("%v"));
-    null_output.write(ylog::Message(ylog::Level::Info, "n", {}, "dropped"));
+    null_output.write(
+        ylog::Message(ylog::Level::Info, "n", {}, "dropped", std::chrono::system_clock::now()));
     null_output.flush();
 
     // 上色只发生在 `%^`/`%$` 的区间内，且只在 sink 接受颜色时。
@@ -81,7 +83,8 @@ auto universal_sinks_behave() -> void {
         ylog::OstreamConfig{.stream = &colored, .color = ylog::ColorMode::Always});
     auto color_any =
         ylog::AnySink(std::move(color_sink), std::make_unique<ylog::PatternFormatter>("%^%v%$"));
-    color_any.write(ylog::Message(ylog::Level::Warning, "n", {}, "warn"));
+    color_any.write(
+        ylog::Message(ylog::Level::Warning, "n", {}, "warn", std::chrono::system_clock::now()));
     check(colored.str() == "\x1b[33mwarn\x1b[0m\n", "color mode wraps the marked range");
 
     // Automatic 在配置期定型，因此这里能读到确定的两态之一。

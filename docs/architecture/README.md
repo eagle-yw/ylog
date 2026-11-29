@@ -37,7 +37,7 @@ flowchart TB
     end
 
     subgraph Core["共享核心"]
-        BASE["detail::LoggerBase 模板基类<br/>name / level / flush_level / sinks"]
+        BASE["detail::LoggerBase 模板基类<br/>name / level / flush_level / sinks / clock"]
         SINKSET["detail::SinkSet<br/>顺序扇出 + 失败锁存"]
         ANYSINK["AnySink<br/>类型擦除 + formatter + 颜色"]
         FMT["Formatter / PatternFormatter"]
@@ -58,9 +58,9 @@ flowchart TB
         NULLS["NullSink"]
     end
 
-    subgraph Support["内部支撑（不导出）"]
-        ERR["ylog_detail_errors<br/>fail_config / guard_call / failure_latch"]
-        OS["ylog_detail_os<br/>thread_id / pid / isatty / utc offset"]
+    subgraph Support["内部支撑（实现分区，不导出）"]
+        ERR["ylog:detail.errors<br/>fail_config / guard_call / failure_latch"]
+        OS["ylog:detail.os<br/>thread_id / pid / isatty / utc offset"]
         LIFE["ylog:sink.file.lifecycle<br/>父目录 / 流打开 / 失败文案"]
     end
 
@@ -117,7 +117,7 @@ flowchart TB
 ## 3. 模块依赖图
 
 箭头表示 `import` 方向（A → B 表示 A 依赖 B）。为避免连线过多，省略了各层到
-`ylog_detail_errors` / `ylog_detail_os` 的支撑依赖。
+`ylog:detail.errors` / `ylog:detail.os` 的支撑依赖。
 
 ```mermaid
 flowchart BT
@@ -188,6 +188,8 @@ logging`。`logging` 单独成区是为了避免 `registry` 与 `logger` 的分�
 | `Level` | [level.cppm](../../src/level.cppm) | 严重性枚举、名称表与字符串解析 | 过滤决策 |
 | `SourceLocation` | [message.cppm](../../src/message.cppm) | 在调用点捕获文件/行号/函数 | 持有字符串 |
 | `Message` | [message.cppm](../../src/message.cppm) | 元信息 + 已格式化文本的只读视图 | 文本生命周期 |
+| `TimestampClock` / `Timestamp` | [clock_types.cppm](../../src/clock/clock_types.cppm) | 时钟源接口与时间戳捕获类型 | 具体取时方式 |
+| `TscClock` / `SystemClock` / `UserClock` | [clock/](../../src/clock) | 三种内置时钟的实现 | 时钟选择 |
 | `PatternFormatter` | [formatter.cppm](../../src/formatter.cppm) | pattern 编译、时间缓存、颜色区间 | 写输出设备 |
 | `AnySink` | [sink.cppm](../../src/sinks/sink.cppm) | 类型擦除、格式化、上色、两级锁 | 选择目的地 |
 | `SinkSet` | [sink.cppm](../../src/sinks/sink.cppm) | 顺序扇出、逐 sink 失败锁存 | 具体 I/O |
@@ -236,7 +238,7 @@ flowchart LR
 
 - 每个 `AsyncLogger` 独占一个 `std::jthread`，线程数随组件数增长。
 - 队列有界，容量与溢出策略在构造期固定。队列里只有消息，flush 不占槽位。
-- 生产者只做格式化、构造 `OwnedMessage`、入队与锁外上报，不等待落盘。
+- 生产者只做格式化（写入复用的 staging 缓冲）、swap 入队与锁外上报，不等待落盘。
 - 工作线程整批取消息（上限 `max_batch = 64`），锁外投递，再回报已写序号。
 
 ### 5.3 锁与同步点
@@ -263,8 +265,8 @@ flowchart LR
    配置，pattern 查询返回快照。
 2. **`Message` 只在投递期间有效**：同步路径活到 `SinkSet::write` 返回，异步路径活到
    `OwnedMessage` 析构。没有 API 返回或保存 `Message`。
-3. **异步文本拥有权转移**：入队后文本归 `OwnedMessage`；丢弃/覆盖时用 `take_text()` 移出，
-   不再复制。
+3. **异步文本缓冲互换**：staging、槽位与批次条目用 `std::string::swap` 传递文本缓冲，
+   任何一方都不销毁容量（ADR-0015）；丢弃/覆盖时用 `take_text()` 移出，不再复制。
 4. **flush 屏障按序号结算**：`flush()` 是处理屏障——返回时，调用前已入队的消息都已交给
    sink（排队期间被覆盖或丢弃的除外），且各 sink 的 `flush` 已被调用；它不保证 sink 写入
    成功，也不保证持久化；`stop()` 不隐式 flush。

@@ -149,7 +149,7 @@ export auto ostream_sink_output(ylog::Level level, ylog::ColorMode mode, std::st
     auto captured = std::ostringstream{};
     auto sink = ylog::OstreamSink(ylog::OstreamConfig{.stream = &captured, .color = mode});
     auto any = ylog::AnySink(std::move(sink), std::make_unique<ylog::PatternFormatter>(pattern));
-    any.write(ylog::Message(level, "n", {}, "msg"));
+    any.write(ylog::Message(level, "n", {}, "msg", std::chrono::system_clock::now()));
     return captured.str();
 }
 

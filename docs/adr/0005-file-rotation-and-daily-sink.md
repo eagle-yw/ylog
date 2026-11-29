@@ -2,6 +2,10 @@
 
 Ylog 以两个独立 `Sink` 采纳 spdlog 的文件轮转能力：`RotatingFileSink` 处理大小阈值，`DailyFileSink` 处理本地零点日界；现有 `FileSink` 保持纯文件输出，按小时 sink 不在范围。两个 sink 只接收格式化后的字符串行，`Sink` concept 不变。按日边界由写入时的 `system_clock::now()` 判定，因此与 spdlog 使用 `msg.time` 的语义存在微小偏差；不为 `AnySink` 增加 Message-aware 可选协议，以保留唯一接缝。
 
+> **后续修正**：按日 sink 的默认 clock 经公开工厂 `default_daily_clock()` 取时钟模块的
+> `ylog::detail::now`（导出类型声明面不写 detail 限定名，ADR-0009）
+> （ADR-0017，TSC 取时）；测试仍可注入自定义 clock。判定语义仍是写入时的墙钟。
+
 配置期（构造、校验、初始打开、递归创建父目录）抛带可操作信息的异常；热路径（`write` / 轮转 / `flush`）失败交给构造期注入的 per-sink `err_handler`（`std::function<void(std::string_view)>`，默认写 stderr 且约每秒一条），不抛异常；`YLOG_NO_EXCEPTIONS` 下配置失败以 `assert` + 终止处理。
 
 大小轮转要求 `max_size > 0`、`max_files <= 200000`；严格 `new_size > max_size` 触发，轮转后写入本条消息；活动文件用原名，备份用 `{basename}.{i}{ext}`，保留最近 `max_files` 个，`max_files == 0` 表示无备份；`rotate_on_open` 默认关闭。按日轮转以本地 `00:00:00` 为边界，`>=` 下次边界时先打开新文件再写入本条；文件名固定 `{basename}_{YYYY-MM-DD}{ext}`，不开放 strftime 样式；`max_files` 只清理本进程运行期间创建的最近 N 个文件，0 表示不删除。两个新 sink 默认追加已有文件，提供 `truncate_on_open` 显式截断；不逐条 flush，仅显式 `flush()` 与大小轮转前 flush。

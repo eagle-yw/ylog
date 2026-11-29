@@ -7,7 +7,7 @@ Ylog 是一个基于 C++26 模块构建的日志库。它把日志级别、消�
 **Level**：日志的严重性等级，如 trace、debug、info、warning、error、critical。
 _Avoid_: 严重度、日志等级
 
-**Message**：一次日志记录的内容与其来源位置的结合体，是格式化与输出之间的传递单位。内容与 logger 名都是借用视图，只在同步投递期间有效；异步投递由内部拥有型消息保证文本存活（ADR-0012）。
+**Message**：一次日志记录的内容与其来源位置的结合体，是格式化与输出之间的传递单位。内容与 logger 名都是借用视图，只在同步投递期间有效；异步投递由内部拥有型消息保证文本存活（ADR-0012），文本缓冲在 staging / 槽位 / 批次条目之间互换（ADR-0015）。默认构造由 logger 选定的时钟给出 `Timestamp`，`timestamp()` 首次读取时才换算成墙钟并缓存（ADR-0017）。
 _Avoid_: 日志条目、LogEntry、record
 
 **SourceLocation**：一条日志产生处的源文件、行号与函数信息。
@@ -66,6 +66,24 @@ _Avoid_: 序号、seq
 
 **准入**：生产者把一条消息交给队列的整个过程（`QueueBarrier::admit`），包括按 `OverflowPolicy` 等待空位、覆盖最旧或丢弃。它的耗时是交接成本的直接度量（诊断字段 `admit_ns`）。
 _Avoid_: 入队（只描述成功的那一支）、enqueue
+
+**Staging**：`AsyncLogger::log` 使用的线程局部文本缓冲（`detail::OwnedMessage`），跨调用保留容量；入队成功时与队列槽位互换，拿回槽位上一代的缓冲（ADR-0015）。同一线程重入 `log()`（例如 formatter 或 `err_handler` 里再记一条）会覆盖它，与同步路径 payload 缓冲的约束一致。
+_Avoid_: 临时字符串、临时缓冲、scratch buffer
+
+**Timestamp**：一次时间戳捕获（ADR-0017）。`tsc != 0` 时是待换算的原始硬件周期计数，`tsc == 0` 时 `value` 已是墙钟。两种形态让 TSC 与直接取时的时钟共用同一个传递类型。
+_Avoid_: 时间戳结构、clock time
+
+**TimestampClock**：所有时钟源实现的接口，只有一个 `now() -> Timestamp`；取时方式由 `LoggerConfig` / `AsyncLoggerConfig` 的 `clock`（`ClockSpec`）在创建期选定（ADR-0017）；`ClockSpec` 构造时校验「User 必须带源」。实现按类型分文件放在 `src/clock/`，由 `ylog::detail::make_clock` 创建。
+_Avoid_: 时钟、time source、clock backend
+
+**ClockSourceType**：选择时钟源的公开枚举：`Tsc`（默认，生产者只读 TSC）、`System`（直接 `system_clock::now()`）、`User`（`UserClockSource` 提供的纳秒时间戳）。`User` 必须同时给出时钟源，否则是配置期错误。
+_Avoid_: 时钟模式、clock kind
+
+**UserClockSource**：用户实现的时钟源接口，`now()` 返回 Unix 纪元以来的纳秒数；用于仿真测试、日志回放与需要伪造时间的场景。它的 `now()` 在生产者线程被调用，必须线程安全；`ClockSpec` 只借用源，源必须比使用它的 logger 活得久。
+_Avoid_: 假时钟、mock clock
+
+**TSC 时钟**：`ClockSourceType::Tsc` 的实现（ADR-0017）。生产者只 `capture()` 一次 `rdtsc`，全局 TSC → 墙钟映射在读取 `Message::timestamp()` 时换算；首次换算校准 2 ms，每 500 ms 用系统时钟重同步，无 invariant TSC 时回退 `std::chrono::system_clock`。
+_Avoid_: rdtsc 时间、硬件时钟、TSC 时间戳
 
 **Flush 屏障**：`flush()` 的处理屏障语义——它返回时，此前入队的消息都已交给 sink（排队期间被覆盖或丢弃的除外），且每个 Sink 的 `flush` 都已被调用；不保证 sink 写入成功，也不保证持久化。
 _Avoid_: 同步点、flush 完成

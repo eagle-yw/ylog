@@ -5,6 +5,7 @@ import :level;
 import :message;
 import :sink;
 import :logger.base;
+import :clock.types;
 
 namespace ylog {
 
@@ -35,6 +36,8 @@ auto payload_buffer() -> std::string& {
 export struct LoggerConfig {
     std::string name{};
     Level level = Level::Info;
+    // 时间戳来源在创建期定型；ClockSpec 在构造时校验「User 必须带源」。
+    ClockSpec clock{};
     std::vector<AnySink> sinks{};  // 默认空：零 sink 合法，语义是丢弃
 };
 
@@ -43,7 +46,7 @@ export struct LoggerConfig {
 export class Logger : public detail::LoggerBase<Logger> {
 public:
     explicit Logger(LoggerConfig config)
-        : LoggerBase(std::move(config.name), config.level, std::move(config.sinks)) {}
+        : LoggerBase(std::move(config.name), config.level, std::move(config.sinks), config.clock) {}
 
     auto flush() -> void { sink_set().flush(); }
 
@@ -67,7 +70,7 @@ public:
         auto& payload = detail::payload_buffer();
         payload.clear();
         std::format_to(std::back_inserter(payload), format, std::forward<Args>(args)...);
-        auto message = Message(level, name(), location, payload);
+        auto message = Message(level, name(), location, payload, current_time());
         sink_set().write(message);
         // flush_on：同步路径在写出后立刻落盘；flush 失败照常向调用方抛出。
         if (level >= flush_level()) {

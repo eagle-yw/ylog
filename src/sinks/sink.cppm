@@ -4,7 +4,7 @@ import std;
 import :level;
 import :message;
 import :formatter;
-import ylog_detail_errors;
+import :detail.errors;
 
 namespace ylog {
 

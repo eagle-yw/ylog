@@ -6,16 +6,53 @@ import :message;
 import :sink;
 import :logger.base;
 import :async.queue;
-import ylog_detail_errors;
+export import :async.types;
+import :clock.types;
+import :detail.errors;
 
 namespace ylog {
 
-// 队列溢出策略。构造后不可变，避免热路径读取配置时产生竞态。
-export enum class OverflowPolicy {
-    Block,          // 队列满时生产者等待空位
-    OverrunOldest,  // 队列满时覆盖最旧的一条消息
-    DiscardNew,     // 队列满时丢弃新来的消息
-};
+namespace detail {
+
+// 生产者的文本 staging：跨调用保留容量，format_to 直接追加，入队时与槽位互换
+// （ADR-0015）。与同步路径的 payload_buffer 一样，不支持同一线程重入 log()。
+auto staging_message() -> OwnedMessage& {
+    thread_local OwnedMessage message;
+    return message;
+}
+
+// 一次入队丢失的上报文案与分发。Admission 已经带了「为什么丢 + 丢了哪些」，
+// 这里不再包一层同形结构，也不再另立一份同义枚举。
+auto describe_loss(Admission::Outcome result, const std::string& text) -> std::string {
+    switch (result) {
+        case Admission::Outcome::overran:
+            return std::format("溢出：覆盖最旧消息 {}（策略 OverrunOldest）", text);
+        case Admission::Outcome::discarded:
+            return std::format("溢出：丢弃新消息 {}（策略 DiscardNew）", text);
+        case Admission::Outcome::rejected:
+            return std::format("组件已停止，丢弃消息 {}", text);
+        case Admission::Outcome::enqueued:
+            break;
+    }
+    return {};
+}
+
+// 每次丢失都上报：spec 的通知面只有 err_handler，靠默认 handler 的限频控制输出量，
+// 而不是在这里把后续的丢失静默掉。
+auto notify_lost(const Admission& admitted, const ErrorHandler& handler) -> void {
+    if (admitted.result == Admission::Outcome::enqueued || !handler) {
+        return;
+    }
+    if (admitted.first_lost) {
+        ylog_detail_errors::safe_err_handler(handler,
+                                             describe_loss(admitted.result, *admitted.first_lost));
+    }
+    for (const auto& text : admitted.extra_lost) {
+        ylog_detail_errors::safe_err_handler(handler, describe_loss(admitted.result, text));
+    }
+}
+
+}  // namespace detail
 
 // 默认 handler 的公开工厂：`AsyncLoggerConfig` 的默认值出现在导出类型的声明面上，
 // 那里不能写 detail 限定名，所以把构造收进这个公开函数。实体在 `detail::errors`，
@@ -30,29 +67,17 @@ export struct AsyncLoggerConfig {
     std::string name{};  // Registry 创建时按名覆盖
     Level level = Level::Info;
     // 队列容量。既是严格上界，也是**预留内存**：无锁环的槽位一次成型（ADR-0014），
-    // 常驻约 queue_capacity × 224 字节（默认 8192 约 1.8 MB）。大容量要自行评估。
+    // 槽位本身 264 字节（`sizeof(detail::Cell)`，内部含一份 OwnedMessage）；文本缓冲
+    // 另有上限 512 B（ADR-0015），合计约
+    // queue_capacity × (sizeof(Cell) + 保留容量 + 2 × SSO) + max_batch 份批次缓冲，
+    // 默认 8192 约 6.5 MB（改 Message / OwnedMessage 的字段后这个数字要同步复核）。
     std::size_t queue_capacity = 8192;
     OverflowPolicy overflow_policy = OverflowPolicy::Block;
     ErrorHandler err_handler = default_error_handler();
+    // 时间戳来源在创建期定型；取时发生在生产者线程（见 AsyncLogger::log），
+    // ClockSpec 在构造时校验「User 必须带源」。
+    ClockSpec clock{};
     std::vector<AnySink> sinks{};  // 默认空：零 sink 合法，语义是丢弃
-};
-
-// 队列交接的诊断快照：准入次数、实际唤醒次数、批次数与已投递条数。默认构建
-// （未开 YLOG_ASYNC_DIAGNOSTICS）恒为 0，热路径没有额外操作。它不是稳定接口，
-// 只用于衡量交接成本（见 ADR-0014）。
-//
-// 它与 detail::QueueDiagnostics 字段一一对应：后者所在的实现分区不导出，公开面
-// 必须另立一份，所以字段列表是刻意重复的。增删字段时两处与 diagnostics() 的映射
-// 必须同步修改。
-export struct AsyncQueueStats {
-    std::uint64_t admits{0};
-    std::uint64_t wakeups{0};
-    std::uint64_t batches{0};
-    std::uint64_t delivered{0};
-    std::uint64_t admit_ns{0};    // 准入入口到结论的累计纳秒（含 CAS 重试与等待）
-    std::uint64_t admit_slow{0};  // 其中超过 1µs 的次数
-    std::uint64_t pop_ns{0};      // 工作线程取一批的累计纳秒
-    std::uint64_t pop_count{0};   // 对应的取批次数
 };
 
 // 异步日志组件：调用线程只做级别检查、Message 构造与入队，
@@ -71,7 +96,7 @@ export struct AsyncQueueStats {
 export class AsyncLogger : public detail::LoggerBase<AsyncLogger> {
 public:
     explicit AsyncLogger(AsyncLoggerConfig config)
-        : LoggerBase(std::move(config.name), config.level, std::move(config.sinks)),
+        : LoggerBase(std::move(config.name), config.level, std::move(config.sinks), config.clock),
           queue_(make_queue(config.queue_capacity, config.overflow_policy)),
           err_handler_(std::move(config.err_handler)) {
         worker_ = std::jthread([this] { run(); });
@@ -100,26 +125,15 @@ public:
     }
 
     auto queue_capacity() const -> std::size_t { return queue_.capacity(); }
-    auto overflow_policy() const -> OverflowPolicy { return public_policy(queue_.policy()); }
+    auto overflow_policy() const -> OverflowPolicy { return queue_.policy(); }
 
     // 测试/诊断接缝：已登记、尚未结算的显式 flush() 请求数。用来确定性地观察
     // 「请求已登记」，不属于稳定接口，生产代码不应依赖。
     auto pending_flush_requests() const -> std::size_t { return queue_.pending_requests(); }
 
-    // 测试/诊断接缝：队列交接计数快照。不属于稳定接口，生产代码不应依赖。
-    auto diagnostics() const -> AsyncQueueStats {
-        auto stats = queue_.diagnostics();
-        return AsyncQueueStats{
-            .admits = stats.admits,
-            .wakeups = stats.wakeups,
-            .batches = stats.batches,
-            .delivered = stats.delivered,
-            .admit_ns = stats.admit_ns,
-            .admit_slow = stats.admit_slow,
-            .pop_ns = stats.pop_ns,
-            .pop_count = stats.pop_count,
-        };
-    }
+    // 诊断接口：队列交接计数快照。字段只服务交接成本的度量（ADR-0014），
+    // 生产代码不应把它当作配置或稳定布局的接口。
+    auto diagnostics() const -> AsyncQueueStats { return queue_.diagnostics(); }
 
     // 处理屏障：返回时工作线程已把本次调用前入队的消息交给 sink（排队期间被
     // OverrunOldest 覆盖或 DiscardNew 丢弃的除外），并对各 sink 调用过 flush。
@@ -132,7 +146,7 @@ public:
     // 并发 flush 各自等自己的目标，互不提前结清。
     auto flush() -> void {
         auto request = queue_.arm_barrier();
-        switch (request.next) {
+        switch (request.kind) {
             case detail::BarrierRequest::Kind::satisfied:
                 return;  // 目标之内没有新消息，sink 也已经是 flush 过的状态
             case detail::BarrierRequest::Kind::worker_gone:
@@ -156,110 +170,37 @@ public:
         if (!should_log(level)) {
             return;
         }
-        // 文本必须先被拥有：Message 只是视图（ADR-0012）。先格式化再建 header，
-        // 时间戳因此仍落在文本生成之后，与改动前一致。
-        auto text = std::format(format, std::forward<Args>(args)...);
-        auto header = Message(level, name(), location, {});
+        // 文本直接写进线程局部的 staging 缓冲（容量跨次复用），不再由 std::format
+        // 返回新字符串。入队成功时 staging 与槽位互换，拿回可复用的旧缓冲
+        // （ADR-0015）；文本必须被拥有，Message 只是视图（ADR-0012）。
+        // staging 是线程局部的：同一线程重入 log()（例如 formatter 或 err_handler 里
+        // 再记一条）会覆盖它，与同步路径 payload_buffer 的重入约束一致。
+        auto& staged = detail::staging_message();
+        auto& text = staged.begin();
+        std::format_to(std::back_inserter(text), format, std::forward<Args>(args)...);
+        // 时间戳在文本生成之后捕获，与改动前一致。
+        staged.attach(Message(level, name(), location, {}, current_time()));
         // Flush 阈值在入队前折算：入队成功后由队列把屏障目标推到这一条。
         auto reached_flush_level = level >= flush_level();
-        auto admitted = queue_.admit(detail::OwnedMessage(std::move(header), std::move(text)),
-                                     reached_flush_level);
-        EnqueueOutcome::from(std::move(admitted)).report(err_handler_);
+        auto admitted = queue_.admit(staged, reached_flush_level);
+        detail::notify_lost(admitted, err_handler_);
     }
 
 private:
-    // 一次入队的结果。三种丢失互斥，共用「为什么丢 + 丢了哪些」，
-    // 上报因此收在一次调用里，log() 尾部不再三个 if 并列。
-    // 用列表是因为 OverrunOldest 在重试期间可能连续驱逐多条，每条都要各自上报。
-    struct EnqueueOutcome {
-        enum class Loss { None, Overrun, Discarded, Rejected };
-
-        Loss loss = Loss::None;
-        // 与 detail::Admission 同形：第一条走 optional（不分配），多条才用 vector。
-        std::optional<std::string> first_lost;
-        std::vector<std::string> extra_lost;
-
-        // 队列给出的后果 → 上报口径。丢失条目的文本由队列从 OwnedMessage 移出，
-        // 这里不再碰 Message：入队这一支已经把消息搬走了。
-        static auto from(detail::Admission admitted) -> EnqueueOutcome {
-            auto outcome = EnqueueOutcome{};
-            switch (admitted.result) {
-                case detail::Admission::Outcome::overran:
-                    outcome.loss = Loss::Overrun;
-                    break;
-                case detail::Admission::Outcome::discarded:
-                    outcome.loss = Loss::Discarded;
-                    break;
-                case detail::Admission::Outcome::rejected:
-                    outcome.loss = Loss::Rejected;
-                    break;
-                case detail::Admission::Outcome::enqueued:
-                    return outcome;  // 入队成功：没有要上报的
-            }
-            outcome.first_lost = std::move(admitted.first_lost);
-            outcome.extra_lost = std::move(admitted.extra_lost);
-            return outcome;
-        }
-
-        // 每次丢失都上报：spec 的通知面只有 err_handler，靠默认 handler 的限频
-        // 控制输出量，而不是在这里把后续的丢失静默掉。
-        auto report(const ErrorHandler& handler) const -> void {
-            if (loss == Loss::None || !handler) {
-                return;
-            }
-            if (first_lost) {
-                ylog_detail_errors::safe_err_handler(handler, describe(*first_lost));
-            }
-            for (const auto& text : extra_lost) {
-                ylog_detail_errors::safe_err_handler(handler, describe(text));
-            }
-        }
-
-    private:
-        auto describe(const std::string& text) const -> std::string {
-            switch (loss) {
-                case Loss::Overrun:
-                    return std::format("溢出：覆盖最旧消息 {}（策略 OverrunOldest）", text);
-                case Loss::Discarded:
-                    return std::format("溢出：丢弃新消息 {}（策略 DiscardNew）", text);
-                case Loss::Rejected:
-                    return std::format("组件已停止，丢弃消息 {}", text);
-                case Loss::None:
-                    break;
-            }
-            return {};
-        }
-    };
-
-    // 配置期校验与「公开枚举 → 队列策略」的唯一映射点。两件事都在工作线程启动之前
-    // 完成：构造失败不会留下半个组件（Registry 依赖这条）。
+    // 配置期校验。在工作线程启动之前完成：构造失败不会留下半个组件（Registry 依赖）。
     static auto make_queue(std::size_t capacity, OverflowPolicy policy) -> detail::QueueBarrier {
         if (capacity == 0) {
             ylog_detail_errors::fail_config<std::invalid_argument>("queue_capacity 必须大于 0");
         }
         switch (policy) {
             case OverflowPolicy::Block:
-                return detail::QueueBarrier(capacity, detail::AdmissionPolicy::block);
             case OverflowPolicy::OverrunOldest:
-                return detail::QueueBarrier(capacity, detail::AdmissionPolicy::overrun_oldest);
             case OverflowPolicy::DiscardNew:
-                return detail::QueueBarrier(capacity, detail::AdmissionPolicy::discard_new);
+                break;  // 已知策略：队列在准入路径上直接分派
+            default:
+                ylog_detail_errors::fail_config<std::invalid_argument>("未知的 overflow_policy");
         }
-        ylog_detail_errors::fail_config<std::invalid_argument>("未知的 overflow_policy");
-        return detail::QueueBarrier(capacity, detail::AdmissionPolicy::block);  // 不可达
-    }
-
-    // 内部策略的公开拼写：组件不保留第二份配置，accessor 从这里翻译回去。
-    static auto public_policy(detail::AdmissionPolicy policy) -> OverflowPolicy {
-        switch (policy) {
-            case detail::AdmissionPolicy::block:
-                return OverflowPolicy::Block;
-            case detail::AdmissionPolicy::overrun_oldest:
-                return OverflowPolicy::OverrunOldest;
-            case detail::AdmissionPolicy::discard_new:
-                return OverflowPolicy::DiscardNew;
-        }
-        return OverflowPolicy::Block;  // 不可达：策略来自构造期校验过的配置
+        return detail::QueueBarrier(capacity, policy);
     }
 
     auto report(std::string text) -> void {
@@ -283,19 +224,19 @@ private:
             [this](std::string_view why) { report(std::format("sink flush 失败：{}", why)); });
     }
 
-    // 工作线程：整批取出、逐条投递，再由下一次 next_work 在锁内结算进度。
-    // 投递与落盘都在队列锁外，「排空到哪一条为止」不再由这里判断——停止时队列先给完
-    // 剩余的批，最后才给 finished。
+    // 工作线程：整批认领、逐条投递，再由下一次 next_work 在锁内结算进度。
+    // 批次条目一次分配、跨批保留：认领时与槽位互换缓冲，投递后只按上限收缩，
+    // 不销毁条目（ADR-0015）。投递与落盘都在队列锁外。
     auto run() -> void {
-        auto batch = std::vector<detail::OwnedMessage>{};
-        batch.reserve(detail::QueueBarrier::max_batch);
+        auto batch = std::array<detail::OwnedMessage, detail::QueueBarrier::max_batch>{};
         for (;;) {
-            batch.clear();  // 上一批的消息在锁外销毁
             auto step = queue_.next_work(batch);
-            switch (step.next) {
+            switch (step.kind) {
                 case detail::Work::Kind::deliver:
-                    for (auto& owned : batch) {
-                        write_to_sinks(owned.view());
+                    for (auto index = std::size_t{0}; index < step.count; ++index) {
+                        write_to_sinks(batch[index].view());
+                        // 长消息不保留容量，避免内存随最大消息放大。
+                        batch[index].shrink_if_large();
                     }
                     break;
                 case detail::Work::Kind::flush:

@@ -16,7 +16,8 @@ module;
 #endif
 #endif
 
-export module ylog_detail_os;
+// 实现分区（不带 export）：只在模块内部可见，不由 ylog 主模块导出。
+module ylog:detail.os;
 
 import std;
 
@@ -28,7 +29,7 @@ namespace ylog_detail_os {
 // 每条 Message 构造都要取一次，而 Linux 的 gettid 是系统调用（实测约 116ns/次，
 // 是一条空日志的 5 倍）。tid 在同一线程内恒定，因此按线程缓存：与 spdlog
 // 的 `static thread_local` 做法一致（os-inl.h 的 thread_id()）。
-export auto thread_id() -> std::size_t {
+auto thread_id() -> std::size_t {
     static thread_local const auto cached = []() -> std::size_t {
 #if defined(_WIN32)
         return static_cast<std::size_t>(::GetCurrentThreadId());
@@ -43,7 +44,7 @@ export auto thread_id() -> std::size_t {
 }
 
 // 进程 id（%P）：与 spdlog 一致，每次格式化时读取。
-export auto process_id() -> std::uint32_t {
+auto process_id() -> std::uint32_t {
 #if defined(_WIN32)
     return static_cast<std::uint32_t>(::_getpid());
 #else
@@ -54,7 +55,7 @@ export auto process_id() -> std::uint32_t {
 // 本地时间转换（秒 → std::tm）。std::localtime 返回静态缓冲区，标准不保证线程安全。
 // 时间格式化（formatter）与按日 sink 都要用它，锁因此必须只有一份——两处各自
 // 持一把锁等于没有互斥，仍会并发读写同一个静态结果。
-export auto localtime(std::time_t seconds) -> std::tm {
+auto localtime(std::time_t seconds) -> std::tm {
     static std::mutex mutex;
     auto lock = std::lock_guard(mutex);
     auto result = std::tm{};
@@ -67,7 +68,7 @@ export auto localtime(std::time_t seconds) -> std::tm {
 // UTC 偏移（分钟），%z 使用。
 // 不用 C++20 tzdb：MSVC 未实现，且依赖运行时 tzdata、取不到时会抛异常；
 // 这里与 spdlog 同为 POSIX 的 tm_gmtoff（Windows 用 mktime/_mkgmtime 差值）。
-export auto utc_offset_minutes(const std::tm& time) -> int {
+auto utc_offset_minutes(const std::tm& time) -> int {
 #if defined(_WIN32)
     auto local_tm = time;
     auto local_seconds = std::mktime(&local_tm);
@@ -83,7 +84,7 @@ export auto utc_offset_minutes(const std::tm& time) -> int {
 
 // stdout / stderr 是否连着终端。颜色只在终端上有意义，所以 Automatic 在配置期用这里
 // 定型一次，热路径不再调用 isatty；不区分终端是否支持颜色（不做 Windows 控制台 API）。
-export auto stdout_is_tty() -> bool {
+auto stdout_is_tty() -> bool {
 #if defined(_WIN32)
     return ::_isatty(::_fileno(stdout)) != 0;
 #else
@@ -91,7 +92,7 @@ export auto stdout_is_tty() -> bool {
 #endif
 }
 
-export auto stderr_is_tty() -> bool {
+auto stderr_is_tty() -> bool {
 #if defined(_WIN32)
     return ::_isatty(::_fileno(stderr)) != 0;
 #else

@@ -56,7 +56,11 @@ handler 总是在某个线程上同步调用：丢弃/停止上报发生在调�
 
 原实现 `next_work` 一次只摘一条消息：每条消息两次队列锁（出队、回报进度），外加一次容量条件变量唤醒。队列满时生产者每条都要 park/wake 一次，Block 策略因此出现性能悬崖——4 线程 250k 条实测只有 44.6k 条/秒，比不阻塞的 `OverrunOldest` 低两个数量级。
 
-现在 `next_work` 一次摘一批（上限 `QueueBarrier::max_batch = 64`），消息搬进调用方提供的缓冲；空出的槽位用一次 `notify_all` 叫醒全部等待的生产者。三条约束保持不变：
+现在 `next_work` 一次摘一批（上限 `QueueBarrier::max_batch = 64`），消息搬进调用方提供的缓冲；空出的槽位用一次 `notify_all` 叫醒全部等待的生产者。
+
+> **后续修正**：容量唤醒已由 [ADR-0016](0016-capacity-wakeup-policy.md) 改为「等待计数 + `notify_one` + 半水位」；本段只保留历史语境，当前实现以 ADR-0016 为准。
+
+三条约束保持不变：
 
 - **屏障仍按序号结算，且这一批不越过待结算目标**：批量被 `flush_target_ - processed_sequence_` 截断，`flush_on` 仍紧跟在触发那一条之后落盘，不会被整批推迟。
 - **队长约束不变**：环内已保留的位置数 `enqueue_pos_ - dequeue_pos_ <= capacity_`；同一时刻最多有一批（≤ 64 条）在 worker 手里，所以进程内的消息总数上限是 `capacity + max_batch`，而 `queue_capacity` 的含义仍然只约束队列本身。存储形态后来由 ADR-0014 换成无锁环，这条约束的表述随之改为位置差。

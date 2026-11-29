@@ -17,7 +17,7 @@ TEST(SinkTest, FormatterSeamRejectsEmptyFormatter) {
     EXPECT_THROW(any.set_formatter(nullptr), std::invalid_argument);
 
     // 拒绝之后原 formatter 仍在：这次违约不改变 sink 的可用状态。
-    any.write(ylog::Message(ylog::Level::Info, "n", {}, "still"));
+    any.write(ylog::Message(ylog::Level::Info, "n", {}, "still", std::chrono::system_clock::now()));
     EXPECT_EQ(captured, "still\n");
 }
 
@@ -73,7 +73,8 @@ TEST(SinkTest, NullSinkWritesNothingAnywhere) {
     auto* saved_err = std::cerr.rdbuf(to_stderr.rdbuf());
 
     auto sink = ylog::AnySink(ylog::NullSink{}, std::make_unique<ylog::PatternFormatter>("%v"));
-    sink.write(ylog::Message(ylog::Level::Info, "n", {}, "dropped"));
+    sink.write(
+        ylog::Message(ylog::Level::Info, "n", {}, "dropped", std::chrono::system_clock::now()));
     sink.flush();
 
     std::cout.rdbuf(saved_out);
@@ -119,7 +120,8 @@ TEST(SinkConcurrencyTest, ConcurrentWritesKeepEveryLineIntact) {
     auto produce = [&sink](int tid) {
         for (int i = 0; i < per_thread; ++i) {
             auto payload = std::format("{}-{:04d}-{}", tid, i, std::string(40, 'x'));
-            auto message = ylog::Message(ylog::Level::Info, "n", {}, payload);
+            auto message = ylog::Message(ylog::Level::Info, "n", {}, payload,
+                                         std::chrono::system_clock::now());
             sink.write(message);
         }
     };
@@ -182,7 +184,8 @@ TEST(SinkConcurrencyTest, FormattingDoesNotHoldTheOutputLock) {
 
     Gate gate;
     auto sink = ylog::AnySink(HeldOutputSink{&gate}, std::make_unique<ProbeFormatter>(&gate));
-    auto message = ylog::Message(ylog::Level::Info, "n", {}, "msg");
+    auto message =
+        ylog::Message(ylog::Level::Info, "n", {}, "msg", std::chrono::system_clock::now());
 
     std::thread first([&sink, &message] { sink.write(message); });
     while (!gate.in_write.load()) {

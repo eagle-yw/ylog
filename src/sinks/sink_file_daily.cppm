@@ -3,8 +3,9 @@ export module ylog:sink.file.daily;
 import std;
 import :sink;
 import :sink.file.lifecycle;
-import ylog_detail_errors;
-import ylog_detail_os;
+import :clock;
+import :detail.errors;
+import :detail.os;
 
 namespace ylog {
 
@@ -47,12 +48,18 @@ inline auto next_midnight(std::chrono::system_clock::time_point now)
 
 }  // namespace detail
 
+// 默认取时工厂：导出类型的默认成员初始化器不能写 detail 限定名（ADR-0009），
+// 与 `default_error_handler()` 同一模式——把 detail 名字收进公开函数体里。
+export auto default_daily_clock() -> std::function<std::chrono::system_clock::time_point()> {
+    return ylog::detail::now;
+}
+
 export struct DailyFileConfig {
     std::string filename;
     std::size_t max_files{7};
     bool truncate_on_open{false};
     ErrorHandler err_handler{ylog_detail_errors::make_default_err_handler()};
-    std::function<std::chrono::system_clock::time_point()> clock{std::chrono::system_clock::now};
+    std::function<std::chrono::system_clock::time_point()> clock{default_daily_clock()};
 };
 
 namespace detail {

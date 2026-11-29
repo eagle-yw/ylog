@@ -1,10 +1,16 @@
+module;
+
+// assert 是宏，import std 带不进来；时间字段缓存的缓冲区大小靠它守前置条件。
+#include <cassert>
+
 export module ylog:formatter;
 
 import std;
 import :level;
 import :message;
-import ylog_detail_errors;
-import ylog_detail_os;
+import :clock;
+import :detail.errors;
+import :detail.os;
 
 namespace ylog {
 
@@ -23,6 +29,16 @@ concept PatternFlag =
 
 namespace detail {
 
+// 十进制数字的公共提取：反序写进 out（个位在前），返回位数。
+inline auto render_digits_backward(char* out, std::uint64_t magnitude) -> std::size_t {
+    auto count = std::size_t{0};
+    do {
+        out[count++] = static_cast<char>('0' + magnitude % 10);
+        magnitude /= 10;
+    } while (magnitude != 0);
+    return count;
+}
+
 // 整数直接写成数字字符。std::to_string 每调用一次分配一份字符串，而一条带时间的
 // pattern 要为 %m/%d/%H/%S… 各调用一次，分配成本占了字段耗时的大头（基准里
 // %m 从 4ns 量级掉到几十 ns 就是这个原因，对比 spdlog 的 append_int）。
@@ -36,12 +52,37 @@ inline auto append_int(std::string& dest, T value) -> void {
             magnitude = 0 - magnitude;  // 取绝对值；对 INT64_MIN 也成立
         }
     }
-    auto digits_start = dest.size();
-    do {
-        dest.push_back(static_cast<char>('0' + magnitude % 10));
-        magnitude /= 10;
-    } while (magnitude != 0);
-    std::reverse(dest.begin() + static_cast<std::ptrdiff_t>(digits_start), dest.end());
+    char digits[20];
+    auto count = render_digits_backward(digits, magnitude);
+    for (auto index = count; index > 0; --index) {
+        dest.push_back(digits[index - 1]);
+    }
+}
+
+// 把定宽补零的整数渲染进调用方缓冲，语义与 append_zero_padded 相同。
+// 调用方保证 out 至少容纳 21 字节（符号 + int64 的最长十进制 + 补零）。
+// 时间字段按秒缓存时用它一次算好，之后每条消息只做一次 append。
+inline auto render_zero_padded(char* out, std::int64_t value, int width) -> std::size_t {
+    assert(width >= 0 && width <= 20);
+    char digits[20];
+    auto negative = value < 0;
+    auto magnitude =
+        negative ? 0 - static_cast<std::uint64_t>(value) : static_cast<std::uint64_t>(value);
+    auto count = render_digits_backward(digits, magnitude);
+
+    auto size = std::size_t{0};
+    // 与 append_zero_padded 一致：零补在符号之前（{:0>N} 语义）。
+    auto total = static_cast<int>(negative) + static_cast<int>(count);
+    for (auto written = total; written < width; ++written) {
+        out[size++] = '0';
+    }
+    if (negative) {
+        out[size++] = '-';
+    }
+    for (auto index = count; index > 0; --index) {
+        out[size++] = digits[index - 1];
+    }
+    return size;
 }
 
 // 定宽补零，用于 %m/%d/%H 等两位字段与 %e/%f/%F 的小数位。
@@ -56,12 +97,34 @@ inline auto append_zero_padded(std::string& dest, std::int64_t value, int width)
     }
 }
 
+// 「同一秒内不变」的定宽数字字段缓存：整段渲染一次，之后每条消息只 append。
+// 与 int_time_formatter / clock_hms_formatter 共用一个实现，避免三件套散落。
+class second_field_cache {
+public:
+    // Fill 签名：size_t(char* out)，把内容写进缓冲并返回长度。
+    template <typename Fill>
+    auto get(std::int64_t second, Fill&& fill) const -> std::string_view {
+        if (second_ != second) {
+            second_ = second;
+            size_ = fill(data_);
+        }
+        return {data_, size_};
+    }
+
+private:
+    static constexpr std::size_t buffer_size{24};
+    // int64 的最长十进制表示是 20 位（含符号），留出补零余量。
+    static_assert(buffer_size >= 21, "second_field_cache 缓冲放不下 int64");
+    mutable std::int64_t second_{std::numeric_limits<std::int64_t>::min()};
+    mutable std::size_t size_{0};
+    mutable char data_[buffer_size]{};
+};
+
 // 秒以下部分（纳秒），%e/%f/%F 与 %+ 共用；与 spdlog 的 time_fraction 同义。
-inline auto nanosecond_fraction(const Message& message) -> std::int64_t {
-    auto duration = message.timestamp().time_since_epoch();
-    auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(duration);
-    auto seconds = std::chrono::duration_cast<std::chrono::seconds>(duration);
-    return (nanos - std::chrono::duration_cast<std::chrono::nanoseconds>(seconds)).count();
+// 直接对纳秒取一秒的余数：比「转成秒再乘回去相减」少一次常量除法与一次乘法。
+inline auto nanosecond_fraction(std::chrono::system_clock::time_point timestamp) -> std::int64_t {
+    auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(timestamp.time_since_epoch());
+    return (nanos % std::chrono::seconds{1}).count();
 }
 
 // 路径最后一段；%@/%s 与 %+ 使用。
@@ -93,8 +156,14 @@ struct color_range {
 
 // 一次 format 调用期间的可变状态：本次的本地时间与被标出的颜色区间。
 // 它随调用产生，不属于编译结果——编译只产出操作列表与时间依赖。
+//
+// 时间戳本身不放这里：要它的字段（%e/%f/%F/%E/%u/%+）直接调 message.timestamp()，
+// Message 自己缓存首次换算结果，因此既不用为纯文本 pattern 付换算成本，也不会
+// 因为多个字段而重复换算。
 struct render_context {
     std::tm time{};
+    // 消息时间戳的整秒数。时间字段格式化器据此缓存「同一秒内不变」的渲染结果。
+    std::int64_t second{0};
     color_range color{};
 };
 
@@ -314,14 +383,14 @@ public:
 private:
     auto format_value(const Message&, render_context& ctx, std::string& dest) const
         -> void override {
-        if (zero_width_ == 0) {
-            append_int(dest, getter_(ctx.time));
-            return;
-        }
-        append_zero_padded(dest, getter_(ctx.time), zero_width_);
+        // 同一秒内字段不变：整段缓存的数字串，避免每条消息重复取模/补零。
+        dest.append(cache_.get(ctx.second, [this, &ctx](char* out) {
+            return render_zero_padded(out, getter_(ctx.time), zero_width_);
+        }));
     }
     field_getter getter_;
     int zero_width_;
+    mutable second_field_cache cache_;
 };
 
 // 12 小时制换算：0 点输出 00、12 点输出 12（与 spdlog 的 to12h 一致）。
@@ -430,12 +499,18 @@ public:
 private:
     auto format_value(const Message&, render_context& ctx, std::string& dest) const
         -> void override {
-        append_zero_padded(dest, ctx.time.tm_hour, 2);
-        dest.push_back(':');
-        append_zero_padded(dest, ctx.time.tm_min, 2);
-        dest.push_back(':');
-        append_zero_padded(dest, ctx.time.tm_sec, 2);
+        // HH:MM:SS 在同一秒内不变，整段缓存。
+        dest.append(cache_.get(ctx.second, [&ctx](char* out) {
+            auto* cursor = out;
+            cursor += render_zero_padded(cursor, ctx.time.tm_hour, 2);
+            *cursor++ = ':';
+            cursor += render_zero_padded(cursor, ctx.time.tm_min, 2);
+            *cursor++ = ':';
+            cursor += render_zero_padded(cursor, ctx.time.tm_sec, 2);
+            return static_cast<std::size_t>(cursor - out);
+        }));
     }
+    mutable second_field_cache cache_;
 };
 
 // `%z`：±HH:MM 的 UTC 偏移。
@@ -460,24 +535,25 @@ private:
 };
 
 // 秒以下字段（%e 毫秒 / %f 微秒 / %F 纳秒），整秒余数补 3/6/9 位。
+// width 是编译期常量，divisor 因此能被编译器折叠成乘法-移位。
+template <int width>
 class fraction_formatter final : public flag_formatter {
 public:
-    fraction_formatter(int width, padding_info info)
-        : flag_formatter(info),
-          width_(width) {
-        divisor_ = 1;
-        for (int index = width; index < 9; ++index) {
-            divisor_ *= 10;
-        }
-    }
+    explicit fraction_formatter(padding_info info)
+        : flag_formatter(info) {}
 
 private:
     auto format_value(const Message& msg, render_context&, std::string& dest) const
         -> void override {
-        append_zero_padded(dest, nanosecond_fraction(msg) / divisor_, width_);
+        constexpr auto divisor = [] {
+            std::int64_t result = 1;
+            for (auto index = width; index < 9; ++index) {
+                result *= 10;
+            }
+            return result;
+        }();
+        append_zero_padded(dest, nanosecond_fraction(msg.timestamp()) / divisor, width);
     }
-    int width_;
-    std::int64_t divisor_{1};
 };
 
 // `%E`：epoch 起的整秒数。
@@ -603,14 +679,15 @@ class elapsed_formatter final : public flag_formatter {
 public:
     explicit elapsed_formatter(padding_info info)
         : flag_formatter(std::move(info)),
-          last_message_time_(std::chrono::system_clock::now()) {}
+          last_message_time_(ylog::detail::now()) {}
 
 private:
     auto format_value(const Message& msg, render_context&, std::string& dest) const
         -> void override {
-        auto delta = std::max(msg.timestamp() - last_message_time_,
-                              std::chrono::system_clock::duration::zero());
-        last_message_time_ = msg.timestamp();
+        auto timestamp = msg.timestamp();
+        auto delta =
+            std::max(timestamp - last_message_time_, std::chrono::system_clock::duration::zero());
+        last_message_time_ = timestamp;
         append_int(dest, std::chrono::duration_cast<Units>(delta).count());
     }
     mutable std::chrono::system_clock::time_point last_message_time_;
@@ -649,7 +726,7 @@ private:
         dest.push_back(':');
         append_zero_padded(dest, ctx.time.tm_sec, 2);
         dest.push_back('.');
-        append_zero_padded(dest, nanosecond_fraction(msg) / 1'000'000, 3);
+        append_zero_padded(dest, nanosecond_fraction(msg.timestamp()) / 1'000'000, 3);
         dest.append("] ");
 
         if (!msg.logger_name().empty()) {
@@ -793,11 +870,11 @@ inline auto make_flag(char flag, padding_info info) -> compiled_flag {
             return {std::make_unique<timezone_formatter>(info), true};
 
         case 'e':
-            return {std::make_unique<fraction_formatter>(3, info)};
+            return {std::make_unique<fraction_formatter<3>>(info)};
         case 'f':
-            return {std::make_unique<fraction_formatter>(6, info)};
+            return {std::make_unique<fraction_formatter<6>>(info)};
         case 'F':
-            return {std::make_unique<fraction_formatter>(9, info)};
+            return {std::make_unique<fraction_formatter<9>>(info)};
         case 'E':
             return {std::make_unique<epoch_formatter>(info)};
 
@@ -998,15 +1075,21 @@ public:
 
     auto format(const Message& message, std::string& dest) -> void override {
         auto ctx = detail::render_context{};
+        // 时间戳只在 pattern 真的需要时才换算：TSC 时钟的首次换算会触发一次 2ms
+        // 校准，纯文本 pattern（如 "%v"）不该为它付钱。需要秒以下精度的字段自己
+        // 调 message.timestamp()，那一次的换算结果由 Message 缓存。
         if (compiled_.need_localtime) {
-            auto secs = std::chrono::duration_cast<std::chrono::seconds>(
-                message.timestamp().time_since_epoch());
+            auto timestamp = message.timestamp();
+            auto secs =
+                std::chrono::duration_cast<std::chrono::seconds>(timestamp.time_since_epoch());
             if (!last_log_secs_ || secs != *last_log_secs_) {
-                cached_tm_ = ylog_detail_os::localtime(
-                    std::chrono::system_clock::to_time_t(message.timestamp()));
+                cached_tm_ =
+                    ylog_detail_os::localtime(std::chrono::system_clock::to_time_t(timestamp));
                 last_log_secs_ = secs;
             }
             ctx.time = cached_tm_;
+            // 时间字段格式化器按这个整秒数判断缓存是否仍然有效。
+            ctx.second = secs.count();
         }
         for (const auto& formatter : compiled_.formatters) {
             formatter->format(message, ctx, dest);

@@ -28,7 +28,7 @@ sequenceDiagram
     else 需要记录
         L->>P: clear + format_to(back_inserter)<br/>复用已有容量
         P-->>L: 文本视图
-        L->>L: Message(level, name(), loc, payload)<br/>捕获 timestamp 与 thread_id
+        L->>L: Message(level, name(), loc, payload, current_time())<br/>捕获 timestamp 与 thread_id
         L->>S: write(message)
         loop 每个 AnySink，按创建顺序
             S->>A: write(message)
@@ -55,8 +55,15 @@ sequenceDiagram
 
 ## 2. 异步日志：入队
 
-`AsyncLogger::log` 先把文本格式化成拥有型字符串，再构造只带元信息的 `Message` header，
-最后连同文本移入 `OwnedMessage`。生产者不等待 sink 落盘。
+`AsyncLogger::log` 把文本用 `std::format_to` 写进线程局部的 staging `OwnedMessage`，
+接上只带元信息的 `Message` header，再与队列槽位互换文本缓冲（ADR-0015）。生产者不等待
+sink 落盘。
+
+- staging 是线程局部的：同一线程重入 `log()`（formatter 或 `err_handler` 里再记一条）
+  会覆盖它，与同步路径 payload 缓冲的约束一致。
+- 时间戳由 logger 创建期选定的时钟给出（默认 TSC）；`Message` 只存 `Timestamp`，
+  `timestamp()` 首次读取时才换算并缓存（ADR-0017）。异步路径因此把 TSC 换算留给
+  工作线程，System / User 时钟则已经是墙钟。
 
 ```mermaid
 sequenceDiagram
@@ -72,10 +79,10 @@ sequenceDiagram
     alt 级别不足
         A-->>C: 直接返回
     else 需要记录
-        A->>A: std::format(...) → 拥有型 text
-        A->>A: Message(level, name, loc, {})<br/>捕获 timestamp 与 thread_id
+        A->>A: std::format_to(staging.text)（容量跨次复用）
+        A->>A: staging.attach(Message(level, name(), loc, {}, current_time()))<br/>捕获 timestamp 与 thread_id
         A->>A: reached_flush = level >= flush_level()
-        A->>Q: admit(OwnedMessage(header, text), reached_flush)
+        A->>Q: admit(staging, reached_flush)
         Q->>Q: inflight_++（seq_cst）
         alt stopping_ 已置位
             Q->>Q: outcome = rejected<br/>take_text()
@@ -123,8 +130,11 @@ sequenceDiagram
 - 队列是有界无锁环（ADR-0014）：入队/出队各自 CAS 一个单调递增的位置计数器，位置本身
   就是消息序号；入队快路径不取任何互斥量，屏障锁只在「每批一次」「每次 flush」
   「满队列等待」「停机」时出现。
-- 队列中只有消息，flush 请求不占槽位，长度严格受 `queue_capacity` 约束。该容量同时是
-  **预留内存**（约 `224 字节 × queue_capacity`，默认 8192 约 1.8 MB）。
+- 队列中只有消息，flush 请求不占槽位，长度严格受 `queue_capacity` 约束。内存有两笔账：
+  **槽位**约 `queue_capacity × (sizeof(Cell) + 2 × SSO + 保留文本容量)`（`Cell` 约
+  224 B，保留上限 512 B），**批次与 staging** 约 `max_batch + 生产者数` 份同量级缓冲
+  （ADR-0014 / ADR-0015）。默认配置下合计约 4–5 MB。超过 512 B 的长消息投递后收缩，
+  但积压期间仍按真实文本占用内存。
 - `Block` 的生产者等待空位时也会被停止请求唤醒，转为 `rejected`，避免排空期间永远等不到
   空位。
 - 每次丢失都上报，输出量由默认 `ErrorHandler` 的限频控制，而不是在入队路径里静默后续丢失。
@@ -152,9 +162,9 @@ sequenceDiagram
             S->>K: 逐 sink flush
             W->>Q: note_flushed(target)
         else 队列非空
-            Q->>Q: 锁外 try_pop，上限 = min(64, 边界 - 队首位置)
-            Q-->>W: deliver(batch)
-            W->>S: 逐条 write_to_sinks(owned.view())
+            Q->>Q: 锁外 try_pop，逐条与批次条目 swap 缓冲<br/>上限 = min(64, 边界 - 队首位置)
+            Q-->>W: deliver(count)
+            W->>S: 逐条 write_to_sinks(batch[i].view())
             W->>Q: 下一轮入口结算 pending_delivered_
         else 队列空且无待结算目标
             Q-->>W: finished
@@ -439,7 +449,7 @@ stateDiagram-v2
     BorrowedView --> Delivered: SinkSet 同步消费完
     Delivered --> [*]
 
-    Formatted --> OwnedMessage: 异步路径 move 文本构造 OwnedMessage
+    Formatted --> OwnedMessage: 异步路径 format_to 写入 staging，入队时 swap 缓冲
     OwnedMessage --> Queued: admit 成功
     OwnedMessage --> Lost: DiscardNew 或停止后拒绝
     Queued --> Delivering: worker 取批

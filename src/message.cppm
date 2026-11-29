@@ -2,7 +2,8 @@ export module ylog:message;
 
 import std;
 import :level;
-import ylog_detail_os;
+import :clock.types;
+import :detail.os;
 
 namespace ylog {
 
@@ -135,19 +136,31 @@ auto reflected(const T& object) -> Reflected<T> {
 // OwnedMessage 文本。同步路径因此不必为文本分配，异步投递用 with_text() 接回视图。
 //
 // timestamp 与 thread_id 在构造点捕获：异步投递报告的是生产者线程与产生时刻。
+// timestamp 在构造点取一次：默认构造只记录原始 TSC，读取 timestamp() 时才换算成
+// 墙钟；logger 传入的 Timestamp 可能已经带墙钟（System / User 时钟，ADR-0017）。
 export class Message {
 public:
+    // 时钟模块给出的时间戳（ADR-0017）：TSC 形态只存原始计数，墙钟形态直接存值。
+    // 真正的换算发生在读取 timestamp() 的线程（同步路径同线程，异步路径是 worker）。
     Message(Level level,
             std::string_view logger_name,
             SourceLocation location,
             std::string_view formatted,
-            std::chrono::system_clock::time_point timestamp = std::chrono::system_clock::now())
+            Timestamp timestamp)
         : level_(level),
           logger_name_(logger_name),
           location_(location),
           formatted_(formatted),
           timestamp_(timestamp),
           thread_id_(ylog_detail_os::thread_id()) {}
+
+    // 显式墙钟时间：固定时间用例与 pattern oracle 使用。
+    Message(Level level,
+            std::string_view logger_name,
+            SourceLocation location,
+            std::string_view formatted,
+            std::chrono::system_clock::time_point timestamp)
+        : Message(level, logger_name, location, formatted, Timestamp::from_wall_clock(timestamp)) {}
 
     // 以同一份元信息（含时间戳与线程 id）和新的文本视图复制一条消息。
     // 异步投递用它把拥有型文本临时接回 Message，不重新捕获线程 id。
@@ -168,7 +181,16 @@ public:
     auto logger_name() const -> std::string_view { return logger_name_; }
     auto location() const -> const SourceLocation& { return location_; }
     auto formatted() const -> std::string_view { return formatted_; }
-    auto timestamp() const -> std::chrono::system_clock::time_point { return timestamp_; }
+    // TSC 形态只在第一次读取时换算，之后复用（multiple sinks / 多个时间字段）；
+    // 已经带墙钟的形态也走同一个 resolve() 并缓存结果。
+    // Message 是单次投递视图，不要在多个线程同时调用 timestamp()。
+    //
+    auto timestamp() const -> std::chrono::system_clock::time_point {
+        if (!resolved_timestamp_) {
+            resolved_timestamp_ = ylog::resolve(timestamp_);
+        }
+        return *resolved_timestamp_;
+    }
     auto thread_id() const -> std::size_t { return thread_id_; }
 
 private:
@@ -176,7 +198,10 @@ private:
     std::string_view logger_name_;
     SourceLocation location_;
     std::string_view formatted_;
-    std::chrono::system_clock::time_point timestamp_;
+    // 原始 TSC 或已经换算好的墙钟，由时钟模块决定（ADR-0017）。
+    Timestamp timestamp_;
+    // 首次 timestamp() 的换算结果；只用于避免同一消息被多个 sink / 字段重复换算。
+    mutable std::optional<std::chrono::system_clock::time_point> resolved_timestamp_;
     std::size_t thread_id_;
 };
 

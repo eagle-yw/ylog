@@ -9,60 +9,98 @@ module ylog:async.queue;
 
 import std;
 import :message;
+import :async.types;
 
 namespace ylog {
 namespace detail {
+
+// 槽位与批次条目保留的文本容量上限（ADR-0015）。超过它的消息投递后不保留容量，
+// 避免长时间运行时内存随最大消息放大；超过上限的消息仍允许逐条分配。
+inline constexpr std::size_t max_retained_text_capacity{512};
 
 // 队列里的消息：Message 只是视图（ADR-0012），而文本必须活到工作线程投递，
 // 因此队列持有 OwnedMessage——header 保存元信息，text 是唯一需要拥有的部分。
 // header 里的 logger 名视图指向 logger 的常驻名字；组件在排空完成后才析构，
 // 所以工作线程访问期间它始终有效。
 //
+// 文本缓冲在 staging、槽位与批次条目之间用 swap 传递（ADR-0015）：任何一方都不销毁
+// 缓冲，稳态下生产者与消费者都不分配、不释放。header 里的 formatted_ 视图由
+// view() 在交换之后重建，不保存指向自身成员的视图。
+//
 // 来源是例外：SourceLocation 显式构造时借用调用方的字符串，生产者可能先于 worker
 // 销毁它们。此时 OwnedMessage 复制 file / function，投递时再接到副本上。
 class OwnedMessage {
 public:
-    OwnedMessage(Message header, std::string text)
-        : header_(header),
-          text_(std::move(text)) {
-        if (header_.location().transient()) {
-            file_.emplace(header_.location().file());
-            function_.emplace(header_.location().function());
+    OwnedMessage() = default;
+
+    // 生产者：文本已经写进 text_，这里接上 header 并复制临时来源。
+    auto attach(Message header) -> void {
+        auto location = header.location();
+        header_.emplace(header);
+        if (location.transient()) {
+            if (!file_) {
+                file_.emplace();
+            }
+            file_->assign(location.file());
+            if (!function_) {
+                function_.emplace();
+            }
+            function_->assign(location.function());
+        } else {
+            file_.reset();
+            function_.reset();
         }
     }
 
-    auto level() const -> Level { return header_.level(); }
+    // 生产者：清空并交回可写缓冲，随后由 std::format_to 直接追加。
+    auto begin() -> std::string& {
+        text_.clear();
+        return text_;
+    }
+
+    auto swap(OwnedMessage& other) noexcept -> void {
+        header_.swap(other.header_);
+        text_.swap(other.text_);
+        file_.swap(other.file_);
+        function_.swap(other.function_);
+    }
 
     // 投递时的视图：文本指向 text_，来源指向本对象的副本（如有），其余元信息
     // （含生产者线程 id）原样带回。
     auto view() const -> Message {
-        auto result = header_.with_text(text_);
-        if (file_) {
+        assert(header_);
+        auto result = header_->with_text(text_);
+        if (file_ && function_) {
             // 副本随本对象存活；这里重新构造视图，不保存指向自身成员的 string_view。
-            result = result.with_location(
-                SourceLocation{std::string_view(*file_), header_.location().line(),
-                               std::string_view(*function_)});
+            result = result.with_location(SourceLocation{std::string_view(*file_),
+                                                         header_->location().line(),
+                                                         std::string_view(*function_)});
         }
         return result;
     }
 
     // 丢弃/覆盖上报用：把文本移出去，丢失路径不再多拷一份。
-    auto take_text() -> std::string { return std::move(text_); }
+    auto take_text() -> std::string {
+        header_.reset();
+        file_.reset();
+        function_.reset();
+        return std::move(text_);
+    }
+
+    // 投递完成后调用：超过保留上限的缓冲不留在批次条目里，避免内存随最大消息放大。
+    // 调用方不得再读取本对象。
+    auto shrink_if_large() -> void {
+        if (text_.capacity() > max_retained_text_capacity) {
+            std::string{}.swap(text_);
+        }
+    }
 
 private:
-    Message header_;
+    std::optional<Message> header_;
     std::string text_;
     // 仅当来源借用调用方存储时非空；为空时 view() 直接用 header_ 里的静态来源。
     std::optional<std::string> file_;
     std::optional<std::string> function_;
-};
-
-// 队列溢出策略的内部拼写。公开的 OverflowPolicy 是配置面上的拼写，留在 :async；
-// 两者的对应关系只出现在 AsyncLogger 构造前的那一对映射函数里。
-enum class AdmissionPolicy {
-    block,
-    overrun_oldest,
-    discard_new,
 };
 
 // 一次入队的后果。丢失条目的文本从 OwnedMessage 移出，上报因此可以留在锁外。
@@ -102,8 +140,9 @@ struct Work {
         finished,
     };
 
-    Kind next = Kind::finished;
+    Kind kind = Kind::finished;
     std::size_t target = 0;  // flush：待结算的落盘目标
+    std::size_t count = 0;   // deliver：本批实际认领的条数
 };
 
 // flush() 的入口判定：目标之内已全部落盘、工作线程还在、或工作线程已退出。
@@ -114,22 +153,8 @@ struct BarrierRequest {
         worker_gone,
     };
 
-    Kind next = Kind::satisfied;
+    Kind kind = Kind::satisfied;
     std::size_t target = 0;
-};
-
-// 队列交接的诊断快照。只在 YLOG_ASYNC_DIAGNOSTICS 构建里累加；默认构建下字段恒为 0，
-// 热路径不产生任何额外操作。它不是稳定接口，只用于回答「每条消息付了几次交接」
-// ——见 ADR-0014 的「内存序」与诊断计数说明。
-struct QueueDiagnostics {
-    std::uint64_t admits = 0;      // 准入调用次数（含被拒绝、覆盖与丢弃）
-    std::uint64_t wakeups = 0;     // 实际发给工作线程的唤醒次数
-    std::uint64_t batches = 0;     // 工作线程成功取批的次数
-    std::uint64_t delivered = 0;   // 已投递的消息条数
-    std::uint64_t admit_ns = 0;    // 准入入口到结论的累计纳秒（含 CAS 重试与等待）
-    std::uint64_t admit_slow = 0;  // 其中超过 1µs 的次数
-    std::uint64_t pop_ns = 0;      // 工作线程取一批的累计纳秒
-    std::uint64_t pop_count = 0;   // 对应的取批次数
 };
 
 inline constexpr bool diagnostics_enabled =
@@ -155,7 +180,7 @@ inline constexpr bool diagnostics_enabled =
 // 存储与内存序见 ADR-0014。锁内不做 sink I/O，也不调 ErrorHandler。
 class QueueBarrier {
 public:
-    QueueBarrier(std::size_t capacity, AdmissionPolicy policy)
+    QueueBarrier(std::size_t capacity, OverflowPolicy policy)
         : cells_(std::make_unique<Cell[]>(capacity)),
           capacity_(capacity),
           policy_(policy) {
@@ -164,9 +189,10 @@ public:
         for (auto index = std::size_t{0}; index < capacity_; ++index) {
             cells_[index].sequence.store(writable_stamp(index), std::memory_order_relaxed);
         }
-        // 生产者唤醒的低水位：积压降到四分之三以下才叫醒等待中的生产者。
-        // 容量很小时它退化为「每批都叫」，与旧行为一致。
-        producer_wake_below_ = capacity_ - capacity_ / 4;
+        // 生产者唤醒的低水位：积压严格低于容量一半才叫醒等待中的生产者。
+        // 低水位越低，生产者一次被唤醒后能连续入队的条数越多，容量唤醒次数越少；
+        // 容量为 1 时取下界 1，退化为「队列空才叫」。
+        producer_wake_below_ = std::max<std::size_t>(capacity_ / 2, 1);
     }
 
     QueueBarrier(const QueueBarrier&) = delete;
@@ -177,23 +203,26 @@ public:
     ~QueueBarrier() = default;
 
     auto capacity() const -> std::size_t { return capacity_; }
-    auto policy() const -> AdmissionPolicy { return policy_; }
+    auto policy() const -> OverflowPolicy { return policy_; }
 
     // 一次出队的上限：把「每条一次交接」摊薄成「每批一次」。
     // 64 是折中——交接成本降到 1/64；flush_on 的落盘仍被屏障目标截断（见 next_work），
     // 不额外推迟；停机排空只多走一趟循环。改动这个值要重跑 bench_async。
     static constexpr std::size_t max_batch{64};
 
+    // 批次条目与槽位保留的文本容量上限见 detail::max_retained_text_capacity（ADR-0015）。
+
     // 生产者的唯一入口。Block 在内部等空位，另外两种当场决定后果。
+    // 成功时 message 与槽位互换缓冲，调用方拿回可复用的旧缓冲；丢失时文本被移出上报。
     // flush_on_arrival：本条达到 Flush 阈值，入队成功后把屏障目标推到它——
     // 生产者不等落盘、不占槽位，与 flush() 共用同一套结算点。
-    auto admit(OwnedMessage message, bool flush_on_arrival) -> Admission;
+    auto admit(OwnedMessage& message, bool flush_on_arrival) -> Admission;
 
     // 工作线程的唯一判定点。返回 flush 时调用方落盘后须 note_flushed，
-    // 返回 deliver 时须把 batch 里的消息全部投递后再调一次本函数（投递结果在入口结算），
-    // 返回 finished 时停止完成已记账并唤醒所有等待者。
-    // 前置条件：batch 为空，且其容量已由调用方保留（通常 reserve(max_batch)）。
-    auto next_work(std::vector<OwnedMessage>& batch) -> Work;
+    // 返回 deliver 时按 Work::count 投递 batch 的前 count 条，再调一次本函数
+    // （投递结果在入口结算）；返回 finished 时停止完成已记账并唤醒所有等待者。
+    // batch 一次分配、跨批保留：认领时与槽位互换缓冲，条目本身不销毁。
+    auto next_work(std::array<OwnedMessage, max_batch>& batch) -> Work;
     auto note_flushed(std::size_t target) -> void;
 
     // 屏障：arm 决定这次 flush 等什么，await 等它结清。
@@ -208,8 +237,8 @@ public:
     }
 
     // 测试/诊断接缝：交接计数快照。默认构建（未开 YLOG_ASYNC_DIAGNOSTICS）恒为 0。
-    auto diagnostics() const -> QueueDiagnostics {
-        return QueueDiagnostics{
+    auto diagnostics() const -> AsyncQueueStats {
+        return AsyncQueueStats{
             .admits = diag_admits_.load(std::memory_order_relaxed),
             .wakeups = diag_wakeups_.load(std::memory_order_relaxed),
             .batches = diag_batches_.load(std::memory_order_relaxed),
@@ -245,10 +274,12 @@ private:
     // 无锁环的下标运算。capacity 是任意正整数，不做 2 的幂假设。
     auto index_of(std::size_t position) const -> std::size_t { return position % capacity_; }
 
-    // 尝试入队；成功时返回位置。失败（环满）不动 message，调用方可重试。
+    // 尝试入队；成功时返回位置，并与 message 互换缓冲。失败（环满）不动 message。
     auto try_push(OwnedMessage& message) -> std::optional<std::size_t>;
-    // 尝试出队；成功时返回位置与消息。空环或对端尚未发布时返回空。
-    auto try_pop() -> std::optional<std::pair<std::size_t, OwnedMessage>>;
+    // 尝试认领一条；成功时把槽位消息与 target 互换缓冲，并立即把槽位戳写回可写。
+    auto try_pop(OwnedMessage& target) -> std::optional<std::size_t>;
+    // 生产者侧驱逐最旧一条（OverrunOldest）：移出文本后立即释放槽位。
+    auto try_evict() -> std::optional<std::pair<std::size_t, std::string>>;
 
     // 已保留的位置数（含已发布与已保留未发布）。名字刻意不叫 occupied：它不是
     // 「实际占用槽位数」，比真实积压略大，因此 Block 的判满偏保守。
@@ -273,6 +304,44 @@ private:
     // 调用方持有 mutex_。最早的待结算边界（0 表示无）。
     auto earliest_boundary_locked() const -> std::size_t;
 
+    // 低水位唤醒：确有等待者、且积压严格低于低水位时叫醒一个。
+    // 调用方持有 mutex_。出批与 flush 两条出口都走这里，保证「每次跌破水位都会再叫」。
+    auto wake_one_producer_locked() -> void {
+        if (producers_waiting_ != 0 && reserved() < producer_wake_below_) {
+            cv_space_.notify_one();
+        }
+    }
+
+    // 在途入队的一个记账单元：析构时把 inflight_ 减回去，并在「最后一个在途入队
+    // 结束 + 已停机」时唤醒工作线程重新评估退出条件。
+    //
+    // 用 RAII 而不是在每个出口手写：入队路径上的丢失上报要给 vector 扩容，
+    // bad_alloc 会从 admit 抛出。漏减一次，停机就永远等不到 inflight 归零，join 挂死。
+    class Inflight {
+    public:
+        explicit Inflight(QueueBarrier& queue) : queue_(queue) {
+            // 在途计数用 seq_cst：停机判据是「工作线程读 inflight」与「生产者读 stopping」
+            // 的 store-buffer 形态，两边都允许读到旧值就会静默丢一条（见 ADR-0014 内存序一节）。
+            queue_.inflight_.fetch_add(1, std::memory_order_seq_cst);
+        }
+
+        ~Inflight() {
+            if (queue_.inflight_.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+                queue_.stopping_.load(std::memory_order_seq_cst)) {
+                // 工作线程可能正等在一个「在途计数已归零」的就绪条件上，没人叫醒它就
+                // 永远睡下去。通知必须在锁内发出：判空与挂起之间收不到锁外通知。
+                auto lock = std::lock_guard{queue_.mutex_};
+                queue_.cv_ready_.notify_all();
+            }
+        }
+
+        Inflight(const Inflight&) = delete;
+        auto operator=(const Inflight&) -> Inflight& = delete;
+
+    private:
+        QueueBarrier& queue_;
+    };
+
     mutable std::mutex mutex_;
     // 三个等待都只用 unique_lock<std::mutex>，因此用不带内部互斥的标准条件变量：
     // condition_variable_any 的每次 notify / wait 都要额外锁一个 shared_ptr<mutex>。
@@ -284,8 +353,11 @@ private:
     alignas(64) std::atomic<std::size_t> enqueue_pos_{0};
     alignas(64) std::atomic<std::size_t> dequeue_pos_{0};
     std::size_t capacity_;
-    std::size_t producer_wake_below_{0};  // 积压降到该值以下才唤醒等容量的生产者
-    AdmissionPolicy policy_;
+    std::size_t producer_wake_below_{0};  // 积压严格低于该值才唤醒等容量的生产者
+    // 正在 cv_space_ 上等待的生产者数量。只在 mutex_ 下读写；释放方据此决定是否
+    // 真的发通知，避免无等待者时的空唤醒。
+    std::size_t producers_waiting_{0};
+    OverflowPolicy policy_;
     // 在途入队数：停机时用来确认「没有生产者正处在检查停止标志与发布之间」。
     // 它和 stopping_ 都只在入队快路径上被生产者触及，因此放在同一条缓存行；
     // worker_waiting_ 由工作线程写、生产者每条都读，单独占一条行避免互相失效。
@@ -330,7 +402,11 @@ inline auto QueueBarrier::try_push(OwnedMessage& message) -> std::optional<std::
         if (diff == 0) {
             if (enqueue_pos_.compare_exchange_weak(position, position + 1,
                                                    std::memory_order_relaxed)) {
-                slot.message.emplace(std::move(message));
+                if (!slot.message) {
+                    slot.message.emplace();
+                }
+                // 与 staging 互换：槽位拿到新文本，调用方拿回槽位上一代留下的缓冲。
+                slot.message->swap(message);
                 // 发布用 seq_cst，与工作线程 has_readable() 的 seq_cst 读配对：
                 // 生产者的「预判工作线程在睡」读到旧值时，工作线程随后的判空一定能
                 // 看到这次发布；若判空也没看到，则必然走锁内通知（不会丢唤醒）。
@@ -346,7 +422,7 @@ inline auto QueueBarrier::try_push(OwnedMessage& message) -> std::optional<std::
     }
 }
 
-inline auto QueueBarrier::try_pop() -> std::optional<std::pair<std::size_t, OwnedMessage>> {
+inline auto QueueBarrier::try_pop(OwnedMessage& target) -> std::optional<std::size_t> {
     auto position = dequeue_pos_.load(std::memory_order_relaxed);
     for (;;) {
         auto& slot = cells_[index_of(position)];
@@ -356,12 +432,37 @@ inline auto QueueBarrier::try_pop() -> std::optional<std::pair<std::size_t, Owne
         if (diff == 0) {
             if (dequeue_pos_.compare_exchange_weak(position, position + 1,
                                                    std::memory_order_relaxed)) {
-                auto message = std::move(*slot.message);
-                slot.message.reset();
+                assert(slot.message);
+                // 与批次条目互换缓冲：条目拿到消息，槽位拿回条目上一代的缓冲。
+                // 认领即释放，容量语义与 ADR-0014 完全一致。
+                target.swap(*slot.message);
                 // 槽位对 position + capacity 重新可写。
                 slot.sequence.store(writable_stamp(position + capacity_),
                                     std::memory_order_release);
-                return std::pair{position, std::move(message)};
+                return position;
+            }
+        } else if (diff < 0) {
+            return std::nullopt;  // 空：该槽位还没有被发布
+        } else {
+            position = dequeue_pos_.load(std::memory_order_relaxed);
+        }
+    }
+}
+
+inline auto QueueBarrier::try_evict() -> std::optional<std::pair<std::size_t, std::string>> {
+    auto position = dequeue_pos_.load(std::memory_order_relaxed);
+    for (;;) {
+        auto& slot = cells_[index_of(position)];
+        auto stamp = slot.sequence.load(std::memory_order_acquire);
+        auto diff = static_cast<std::intptr_t>(stamp) -
+                    static_cast<std::intptr_t>(readable_stamp(position));
+        if (diff == 0) {
+            if (dequeue_pos_.compare_exchange_weak(position, position + 1,
+                                                   std::memory_order_relaxed)) {
+                auto text = slot.message ? slot.message->take_text() : std::string{};
+                slot.sequence.store(writable_stamp(position + capacity_),
+                                    std::memory_order_release);
+                return std::pair{position, std::move(text)};
             }
         } else if (diff < 0) {
             return std::nullopt;  // 空：该槽位还没有被发布
@@ -385,16 +486,15 @@ inline auto QueueBarrier::earliest_boundary_locked() const -> std::size_t {
     return boundary;
 }
 
-inline auto QueueBarrier::admit(OwnedMessage message, bool flush_on_arrival) -> Admission {
+inline auto QueueBarrier::admit(OwnedMessage& message, bool flush_on_arrival) -> Admission {
     if constexpr (diagnostics_enabled) {
         diag_admits_.fetch_add(1, std::memory_order_relaxed);
     }
 #if defined(YLOG_ASYNC_DIAGNOSTICS)
     auto admit_start = std::chrono::steady_clock::now();
 #endif
-    // 在途计数用 seq_cst：停机判据是「工作线程读 inflight」与「生产者读 stopping」的
-    // store-buffer 形态，两边都允许读到旧值就会静默丢一条（见 ADR-0014 内存序一节）。
-    inflight_.fetch_add(1, std::memory_order_seq_cst);
+    // 在途计数用 RAII：任何出口（含丢失上报扩容抛 bad_alloc）都必须把它减回去。
+    auto inflight = Inflight{*this};
     auto result = Admission{};
     auto position = std::optional<std::size_t>{};
 
@@ -403,7 +503,7 @@ inline auto QueueBarrier::admit(OwnedMessage message, bool flush_on_arrival) -> 
         result.add_lost(message.take_text());
     } else {
         switch (policy_) {
-            case AdmissionPolicy::block:
+            case OverflowPolicy::Block:
                 for (;;) {
                     if (auto pushed = try_push(message)) {
                         position = pushed;
@@ -416,29 +516,30 @@ inline auto QueueBarrier::admit(OwnedMessage message, bool flush_on_arrival) -> 
                         result.add_lost(message.take_text());
                         break;
                     }
+                    ++producers_waiting_;
                     cv_space_.wait(lock, [this] {
-                        return stopping_.load(std::memory_order_seq_cst) ||
-                               reserved() < capacity_;
+                        return stopping_.load(std::memory_order_seq_cst) || reserved() < capacity_;
                     });
+                    --producers_waiting_;
                 }
                 break;
-            case AdmissionPolicy::overrun_oldest:
+            case OverflowPolicy::OverrunOldest:
                 for (;;) {
                     if (auto pushed = try_push(message)) {
                         position = pushed;
                         break;
                     }
-                    // 环满：先出队摘掉最旧的一条，再重试。出队位置是原子的，生产者做
+                    // 环满：先摘掉最旧的一条，再重试。出队位置是原子的，生产者做
                     // 这一次出队与工作线程出队互不冲突。多生产者下重试期间可能被别的
                     // 生产者再抢占位，于是一轮里驱逐多条——每条都单独记下来，
                     // 保持「每丢一条就上报一次」的既有口径。
-                    if (auto victim = try_pop()) {
+                    if (auto victim = try_evict()) {
                         result.result = Admission::Outcome::overran;
-                        result.add_lost(victim->second.take_text());
+                        result.add_lost(std::move(victim->second));
                     }
                 }
                 break;
-            case AdmissionPolicy::discard_new:
+            case OverflowPolicy::DiscardNew:
                 if (auto pushed = try_push(message)) {
                     position = pushed;
                 } else {
@@ -473,14 +574,6 @@ inline auto QueueBarrier::admit(OwnedMessage message, bool flush_on_arrival) -> 
         }
     }
 
-    auto remaining = inflight_.fetch_sub(1, std::memory_order_seq_cst);
-    if (remaining == 1 && stopping_.load(std::memory_order_seq_cst)) {
-        // 最后一个在途入队结束且已停机：叫醒工作线程重新评估退出条件，否则它可能
-        // 永远等在一个「在途计数已归零」的就绪条件上。与其它通知一样必须在锁内发出：
-        // 工作线程的「谓词为假 → 尚未挂起」之间收不到锁外通知（会丢唤醒、卡住 join）。
-        auto lock = std::lock_guard{mutex_};
-        cv_ready_.notify_all();
-    }
     // 只有工作线程确实在等时才通知。通知必须在锁内发出：条件变量的「判空 → 进入
     // 等待」是持锁完成的，锁外的通知可能落在这两步之间而丢失（实测会挂死）。
     // 锁外先做一次 seq_cst 预判，避免每条消息都去抢屏障锁；预判为假时，工作线程
@@ -498,10 +591,12 @@ inline auto QueueBarrier::admit(OwnedMessage message, bool flush_on_arrival) -> 
             cv_ready_.notify_one();
         }
     }
+    // 出作用域时由 Inflight 把在途计数减回去；若这是最后一个在途入队且已停机，
+    // 它会顺手叫醒工作线程重新评估退出条件。
     return result;
 }
 
-inline auto QueueBarrier::next_work(std::vector<OwnedMessage>& batch) -> Work {
+inline auto QueueBarrier::next_work(std::array<OwnedMessage, max_batch>& batch) -> Work {
     for (;;) {
         // 结算上一批的投递结果，并取本批的条数上限：屏障锁每批只取一次。
         auto boundary = std::size_t{0};
@@ -514,7 +609,8 @@ inline auto QueueBarrier::next_work(std::vector<OwnedMessage>& batch) -> Work {
             }
             boundary = earliest_boundary_locked();
             if (boundary != 0 && processed_sequence_ >= boundary) {
-                return Work{.next = Work::Kind::flush, .target = boundary};
+                wake_one_producer_locked();
+                return Work{.kind = Work::Kind::flush, .target = boundary};
             }
             if (boundary != 0) {
                 // 本批不越过最早待结算边界：flush 才紧跟触发它那一条之后。
@@ -530,12 +626,11 @@ inline auto QueueBarrier::next_work(std::vector<OwnedMessage>& batch) -> Work {
         auto last = std::size_t{0};
         auto count = std::size_t{0};
         while (count < limit) {
-            auto item = try_pop();
-            if (!item) {
+            auto position = try_pop(batch[count]);
+            if (!position) {
                 break;
             }
-            last = item->first;
-            batch.push_back(std::move(item->second));
+            last = *position;
             ++count;
         }
 
@@ -545,11 +640,9 @@ inline auto QueueBarrier::next_work(std::vector<OwnedMessage>& batch) -> Work {
                 // 入口才会把它提升为 processed_sequence_，flush 因此不会提前返回。
                 auto lock = std::lock_guard{mutex_};
                 pending_delivered_ = last + 1;
-                // 空出的槽位叫醒等待的生产者，但只在积压明显下降时叫：批次变小之后，
-                // 每批一次 notify_all 会让一批生产者反复醒来又堵回去。
-                if (reserved() <= producer_wake_below_) {
-                    cv_space_.notify_all();
-                }
+                // 空出的槽位叫醒等待的生产者：通知仍在锁内发出，避免
+                // 「判满 → 进入等待」之间丢唤醒。
+                wake_one_producer_locked();
             }
             if constexpr (diagnostics_enabled) {
                 diag_batches_.fetch_add(1, std::memory_order_relaxed);
@@ -557,20 +650,31 @@ inline auto QueueBarrier::next_work(std::vector<OwnedMessage>& batch) -> Work {
             }
 #if defined(YLOG_ASYNC_DIAGNOSTICS)
             diag_pop_ns_.fetch_add(
-                static_cast<std::uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - pop_start)
-                        .count()),
+                static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::steady_clock::now() - pop_start)
+                                               .count()),
                 std::memory_order_relaxed);
             diag_pop_count_.fetch_add(1, std::memory_order_relaxed);
 #endif
-            return Work{.next = Work::Kind::deliver};
+            return Work{.kind = Work::Kind::deliver, .count = count};
         }
 
         // 队列为空且没有可投递的消息。若仍有残留目标，先落盘把它们结清，
         // 避免等待者饿死——队列已空，不会再有新的写入需要这次 flush 覆盖。
         if (boundary != 0) {
-            return Work{.next = Work::Kind::flush, .target = boundary};
+            // 例外：limit != 0 说明 dequeue 还没走到目标，而一条也取不到——位置已被
+            // 生产者 CAS 抢到、只是还没发布。此时目标之内仍有消息要写进 sink，现在
+            // 结算会让 await_barrier 先于这条消息返回。退回循环顶部等它发布；
+            // 发布只是一次 swap 加一次 seq_cst store，自旋窗口有限，不会死循环：
+            // 目标被推进（limit 变成 0）或消息可读，两条路都会离开本分支。
+            if (limit != 0) {
+                continue;
+            }
+            {
+                auto lock = std::lock_guard{mutex_};
+                wake_one_producer_locked();
+            }
+            return Work{.kind = Work::Kind::flush, .target = boundary};
         }
 
         auto lock = std::unique_lock{mutex_};
@@ -578,9 +682,7 @@ inline auto QueueBarrier::next_work(std::vector<OwnedMessage>& batch) -> Work {
         // 这里只等 inflight 归零、不要求环为空——否则会一边持锁空转一边和收尾生产者
         // 抢这把锁。最后一个入队者归零时会通知，因此这里可以真睡。
         if (stopping_.load(std::memory_order_seq_cst)) {
-            cv_ready_.wait(lock, [this] {
-                return inflight_.load(std::memory_order_seq_cst) == 0;
-            });
+            cv_ready_.wait(lock, [this] { return inflight_.load(std::memory_order_seq_cst) == 0; });
             if (empty()) {
                 // 收尾与 flush() 并发时，可能刚有调用方在「上一轮判边界」之后登记了
                 // 目标：此时不能直接退出，否则 await_barrier 永远等不到结算。
@@ -593,7 +695,7 @@ inline auto QueueBarrier::next_work(std::vector<OwnedMessage>& batch) -> Work {
                 cv_space_.notify_all();
                 cv_ready_.notify_all();
                 cv_flushed_.notify_all();
-                return Work{.next = Work::Kind::finished};
+                return Work{.kind = Work::Kind::finished};
             }
             continue;  // 停机窗口里仍有消息入队：回去把它排空
         }
@@ -615,8 +717,7 @@ inline auto QueueBarrier::note_flushed(std::size_t target) -> void {
     // 这次 sink flush 发生在 processed_sequence_ 之前的所有写入之后（worker 是唯一
     // 写者），所以它同时结算了所有小于等于该水位的请求。
     flushed_sequence_ = std::max({flushed_sequence_, target, processed_sequence_});
-    flush_requests_.erase(flush_requests_.begin(),
-                          flush_requests_.upper_bound(flushed_sequence_));
+    flush_requests_.erase(flush_requests_.begin(), flush_requests_.upper_bound(flushed_sequence_));
     // 当前 flush_on 目标结清后，把冻结期间合并的下一轮目标提升上来；若它也已
     // 被这次 flush 覆盖，继续提升（或清空），不重复刷写。
     while (flush_target_ != 0 && flush_target_ <= flushed_sequence_) {
@@ -633,14 +734,14 @@ inline auto QueueBarrier::arm_barrier() -> BarrierRequest {
     auto target = enqueue_pos_.load(std::memory_order_acquire);
     if (worker_finished_) {
         // 工作线程已退出，没人会把 sink 推进到目标：调用方自己落盘。
-        return BarrierRequest{.next = BarrierRequest::Kind::worker_gone, .target = target};
+        return BarrierRequest{.kind = BarrierRequest::Kind::worker_gone, .target = target};
     }
     if (flushed_sequence_ >= target) {
-        return BarrierRequest{.next = BarrierRequest::Kind::satisfied, .target = target};
+        return BarrierRequest{.kind = BarrierRequest::Kind::satisfied, .target = target};
     }
     flush_requests_.insert(target);
     cv_ready_.notify_one();
-    return BarrierRequest{.next = BarrierRequest::Kind::wait, .target = target};
+    return BarrierRequest{.kind = BarrierRequest::Kind::wait, .target = target};
 }
 
 inline auto QueueBarrier::await_barrier(std::size_t target) -> void {

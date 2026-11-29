@@ -3,7 +3,7 @@ export module ylog:sink.file.rotating;
 import std;
 import :sink;
 import :sink.file.lifecycle;
-import ylog_detail_errors;
+import :detail.errors;
 
 namespace ylog {
 

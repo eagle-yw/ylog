@@ -6,7 +6,7 @@ padding 与 spdlog 的 `scoped_padder` 同构：默认补在值左侧（值右�
 
 `%t` 需要的线程 id 在 `Message` 构造点捕获（Linux 取内核 TID，与 spdlog 的 `os::thread_id()` 一致），因此异步 sink 报告的是生产者线程；`%P` 在每次格式化时读取 PID；`%z` 用 `tm_gmtoff` 计算本地偏移。`%^`/`%$` 只记录位置、不写转义序列；由于 `Message` 不可变，区间状态落在 `PatternFormatter` 上并通过 `color_range()` 暴露，与 spdlog 把它写进 `log_msg` 的可观察结果一致。
 
-标准库没有这三项的可用数值接口（`std::thread::id` 不可取数且哈希不保证不碰撞、没有进程设施、`std::tm` 没有偏移字段；C++20 tzdb 在 MSVC 缺失且依赖运行时 tzdata），因此平台相关代码只放在 `ylog_detail_os`：`thread_id()`、`process_id()`、`utc_offset_minutes()`。`message`/`formatter` 里不出现平台宏，移植时只改这一个模块。
+标准库没有这三项的可用数值接口（`std::thread::id` 不可取数且哈希不保证不碰撞、没有进程设施、`std::tm` 没有偏移字段；C++20 tzdb 在 MSVC 缺失且依赖运行时 tzdata），因此平台相关代码只放在 `ylog:detail.os`（命名空间 `ylog_detail_os`）：`thread_id()`、`process_id()`、`utc_offset_minutes()`。`message`/`formatter` 里不出现平台宏，移植时只改这一个模块。
 
 ## Considered Options
 

@@ -40,7 +40,8 @@ TEST(FormatterTest, PatternFlagConcept) {
 
 TEST(FormatterTest, ColorRangeIsReadableThroughTheBaseClass) {
     auto formatter = ylog::PatternFormatter("%^%l%$ %v");
-    auto message = ylog::Message(ylog::Level::Info, "n", {}, "msg");
+    auto message =
+        ylog::Message(ylog::Level::Info, "n", {}, "msg", std::chrono::system_clock::now());
     auto out = std::string{};
     formatter.format(message, out);
 
@@ -68,7 +69,8 @@ TEST(FormatterTest, DefaultColorRangeIsEmpty) {
 
 TEST(FormatterTest, FullPatternMarksTheLevelNameForColor) {
     auto formatter = ylog::PatternFormatter("%+");
-    auto message = ylog::Message(ylog::Level::Warning, "n", {}, "msg");
+    auto message =
+        ylog::Message(ylog::Level::Warning, "n", {}, "msg", std::chrono::system_clock::now());
     auto out = std::string{};
     formatter.format(message, out);
 
@@ -87,7 +89,8 @@ TEST(FormatterTest, CustomFlagRegistration) {
     auto formatter = ylog::PatternFormatter("%x:%v");
     formatter.add_flag('x', Marker{});
 
-    auto message = ylog::Message(ylog::Level::Info, "n", {}, "msg");
+    auto message =
+        ylog::Message(ylog::Level::Info, "n", {}, "msg", std::chrono::system_clock::now());
     std::string out;
     formatter.format(message, out);
     EXPECT_EQ(out, "custom:msg\n");
@@ -103,7 +106,8 @@ TEST(FormatterTest, CustomFlagOverridesBuiltin) {
     auto formatter = ylog::PatternFormatter("%v");
     formatter.add_flag('v', Override{});
 
-    auto message = ylog::Message(ylog::Level::Info, "n", {}, "msg");
+    auto message =
+        ylog::Message(ylog::Level::Info, "n", {}, "msg", std::chrono::system_clock::now());
     std::string out;
     formatter.format(message, out);
     EXPECT_EQ(out, "OVERRIDE\n");
@@ -134,7 +138,8 @@ TEST(FormatterTest, AddFlagRecompilesAndSuppliesTime) {
     };
 
     auto formatter = ylog::PatternFormatter("%Q");
-    auto message = ylog::Message(ylog::Level::Info, "n", {}, "msg");
+    auto message =
+        ylog::Message(ylog::Level::Info, "n", {}, "msg", std::chrono::system_clock::now());
     std::string out;
     formatter.format(message, out);
     EXPECT_EQ(out, "%Q\n");
@@ -158,7 +163,8 @@ TEST(FormatterTest, ClonePreservesCustomFlags) {
     original.add_flag('x', Marker{});
 
     auto copied = original.clone();
-    auto message = ylog::Message(ylog::Level::Info, "n", {}, "msg");
+    auto message =
+        ylog::Message(ylog::Level::Info, "n", {}, "msg", std::chrono::system_clock::now());
     std::string out;
     copied->format(message, out);
     EXPECT_EQ(out, "CUSTOM\n");
@@ -183,7 +189,8 @@ TEST(FormatterTest, CloneRegistrationsAreIndependent) {
     copied_pattern.add_flag('q', Extra{});
     copied_pattern.set_pattern("%x%q");
 
-    auto message = ylog::Message(ylog::Level::Info, "n", {}, "msg");
+    auto message =
+        ylog::Message(ylog::Level::Info, "n", {}, "msg", std::chrono::system_clock::now());
     std::string copied_out, original_out;
     copied_pattern.format(message, copied_out);
     EXPECT_EQ(copied_out, "AB\n");
@@ -203,7 +210,8 @@ TEST(FormatterTest, CustomFlagPadding) {
     auto formatter = ylog::PatternFormatter("%-5x|%v");
     formatter.add_flag('x', Marker{});
 
-    auto message = ylog::Message(ylog::Level::Info, "n", {}, "msg");
+    auto message =
+        ylog::Message(ylog::Level::Info, "n", {}, "msg", std::chrono::system_clock::now());
     std::string out;
     formatter.format(message, out);
     EXPECT_EQ(out, "ab   |msg\n");
@@ -220,7 +228,8 @@ TEST(FormatterTest, CustomFlagOccurrencesAreIndependent) {
     auto formatter = ylog::PatternFormatter("%x%x");
     formatter.add_flag('x', Counter{});
 
-    auto message = ylog::Message(ylog::Level::Info, "n", {}, "msg");
+    auto message =
+        ylog::Message(ylog::Level::Info, "n", {}, "msg", std::chrono::system_clock::now());
     std::string out;
     formatter.format(message, out);
     EXPECT_EQ(out, "11\n");
@@ -238,7 +247,8 @@ TEST(FormatterTest, CustomFlagReceivesMessage) {
     std::string seen;
     formatter.add_flag('x', NameFlag{&seen});
 
-    auto message = ylog::Message(ylog::Level::Info, "logger-name", {}, "msg");
+    auto message = ylog::Message(ylog::Level::Info, "logger-name", {}, "msg",
+                                 std::chrono::system_clock::now());
     std::string out;
     formatter.format(message, out);
     EXPECT_EQ(seen, "logger-name");
@@ -247,7 +257,8 @@ TEST(FormatterTest, CustomFlagReceivesMessage) {
 
 TEST(FormatterTest, UnknownFlagRemainsLiteral) {
     auto formatter = ylog::PatternFormatter("%q");
-    auto message = ylog::Message(ylog::Level::Info, "n", {}, "msg");
+    auto message =
+        ylog::Message(ylog::Level::Info, "n", {}, "msg", std::chrono::system_clock::now());
     std::string out;
     formatter.format(message, out);
     EXPECT_EQ(out, "%q\n");
@@ -353,7 +364,8 @@ TEST(FormatterTest, SetPatternFanoutPreservesCustomFlags) {
 
 TEST(FormatterTest, Padding) {
     auto formatter = ylog::PatternFormatter("%-8l|%v");
-    auto message = ylog::Message(ylog::Level::Info, "n", {}, "msg");
+    auto message =
+        ylog::Message(ylog::Level::Info, "n", {}, "msg", std::chrono::system_clock::now());
     std::string out;
     formatter.format(message, out);
     // "Info" 左对齐补到 8 宽度 -> "Info    |msg\n"

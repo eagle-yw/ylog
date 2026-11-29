@@ -23,7 +23,8 @@ void bench_formatter(benchmark::State& state, std::string pattern) {
     auto location = ylog::SourceLocation{"a/b/c/d/myfile.cpp", 123, "some_func()"};
     auto message = ylog::Message{
         ylog::Level::Info, "logger-name", location,
-        "Hello. This is some message with length of 80                                   "};
+        "Hello. This is some message with length of 80                                   ",
+        std::chrono::system_clock::now()};
 
     for (auto _ : state) {
         dest.clear();

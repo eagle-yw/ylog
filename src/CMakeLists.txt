@@ -6,12 +6,18 @@ set(YLOG_MODULE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/formatter.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/logger_base.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/logger.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/async_types.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/async.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/async_queue.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/registry.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/logging.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/detail/errors.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/detail/os.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/clock/clock_types.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/clock/clock_tsc.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/clock/clock_system.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/clock/clock_user.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/clock/clock.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/sinks/sink.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/sinks/sink_stdout.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/sinks/sink_ostream.cppm

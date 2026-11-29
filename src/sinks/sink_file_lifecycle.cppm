@@ -8,7 +8,7 @@ module ylog:sink.file.lifecycle;
 
 import std;
 import :sink;
-import ylog_detail_errors;
+import :detail.errors;
 
 namespace ylog {
 

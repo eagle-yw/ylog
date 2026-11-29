@@ -7,7 +7,7 @@ import :sink;
 import :sink.stdout;
 import :logger;
 import :async;
-import ylog_detail_errors;
+import :detail.errors;
 
 namespace ylog {
 

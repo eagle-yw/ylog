@@ -127,11 +127,47 @@ auto bm_logger_file_default_pattern(benchmark::State& state) -> void {
                              }}});
 }
 
+// 时钟来源对比：同样走 Logger 与 NullSink，只切换 ClockSpec。
+// 两者差值反映 TSC（捕获 + 按需换算）与 system_clock 直接取时的成本。
+auto clock_logger_bench(benchmark::State& state, ylog::ClockSourceType source) -> void {
+    auto logger = ylog::Logger{ylog::LoggerConfig{
+        .name = "clock",
+        .clock = ylog::ClockSpec{source},
+        .sinks = ylog::make_sinks(ylog::AnySink{ylog::NullSink{}, std::string_view{"%v"}}),
+    }};
+    logger.info({}, "warmup");  // 触发 TSC 的一次性校准，不计入测量
+    for (auto _ : state) {
+        logger.info({}, "Hello logger: msg number {}", 1);
+    }
+}
+
+// 裸 system_clock 下界参考。
+auto clock_system_bench(benchmark::State& state) -> void {
+    auto sink = std::uint64_t{0};
+    for (auto _ : state) {
+        sink = sink + static_cast<std::uint64_t>(
+                          std::chrono::system_clock::now().time_since_epoch().count());
+    }
+    benchmark::DoNotOptimize(sink);
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
     try {
         bench::prepare_directory(bench_directory);
+
+        benchmark::RegisterBenchmark("clock/logger_tsc", clock_logger_bench,
+                                     ylog::ClockSourceType::Tsc)
+            ->Iterations(iterations)
+            ->Unit(benchmark::kNanosecond);
+        benchmark::RegisterBenchmark("clock/logger_system", clock_logger_bench,
+                                     ylog::ClockSourceType::System)
+            ->Iterations(iterations)
+            ->Unit(benchmark::kNanosecond);
+        benchmark::RegisterBenchmark("clock/system", clock_system_bench)
+            ->Iterations(iterations)
+            ->Unit(benchmark::kNanosecond);
 
         benchmark::RegisterBenchmark("ofstream", ofstream_bench, std::size_t{0})
             ->Iterations(iterations)

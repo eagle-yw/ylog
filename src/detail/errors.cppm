@@ -3,20 +3,21 @@ module;
 // assert 是宏，`import std;` 带不进来。
 #include <cassert>
 
-export module ylog_detail_errors;
+// 实现分区（不带 export）：只在模块内部可见，不由 ylog 主模块导出。
+module ylog:detail.errors;
 
 import std;
 
 namespace ylog_detail_errors {
 
-export inline constexpr bool exceptions_enabled =
+inline constexpr bool exceptions_enabled =
 #ifdef YLOG_NO_EXCEPTIONS
     false;
 #else
     true;
 #endif
 
-export template <class Error = std::invalid_argument, bool Enabled = exceptions_enabled>
+template <class Error = std::invalid_argument, bool Enabled = exceptions_enabled>
 auto fail_config(std::string_view reason) -> void {
     if constexpr (Enabled) {
         throw Error(std::string(reason));
@@ -70,13 +71,13 @@ private:
 
 // 默认 err_handler 的唯一实现：sink 配置结构体与 `AsyncLoggerConfig` 都从这里取值。
 // 每次调用各持一份窗口——限频是 per-sink 的，不是全局的。
-export auto make_default_err_handler() -> std::function<void(std::string_view)> {
+auto make_default_err_handler() -> std::function<void(std::string_view)> {
     return rate_limited_reporter{};
 }
 
 // 热路径失败的上报锁存：连续失败只上报一次，成功之后由调用方复位。
 // 与默认 handler 的限频是两件事：前者压住同一次故障的重复上报，后者压住频率。
-export class failure_latch {
+class failure_latch {
 public:
     // 进入失败状态时返回 true，此后持续失败返回 false。
     auto enter_failure() -> bool {
@@ -93,7 +94,7 @@ private:
     bool reported_{false};
 };
 
-export template <bool Enabled = exceptions_enabled, class F>
+template <bool Enabled = exceptions_enabled, class F>
 auto safe_err_handler(F&& handler, std::string_view message) -> void {
     if constexpr (Enabled) {
         try {
@@ -114,7 +115,7 @@ auto safe_err_handler(F&& handler, std::string_view message) -> void {
 //
 // 必须是模板：-fno-exceptions 下 try/catch 的语义检查发生在实例化期，
 // 被 if constexpr 丢弃的分支才不会报「exception handling disabled」。
-export template <typename Action, typename OnFailure>
+template <typename Action, typename OnFailure>
 auto guard_call(Action&& action, OnFailure&& on_failure) -> bool {
     if constexpr (exceptions_enabled) {
         try {

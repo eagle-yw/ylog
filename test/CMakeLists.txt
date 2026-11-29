@@ -31,6 +31,7 @@ FetchContent_MakeAvailable(googletest)
 add_executable(unit_test
     logger_test.cpp
     formatter_test.cpp
+    clock_test.cpp
     async_logger_test.cpp
     registry_test.cpp
     sink_test.cpp
@@ -55,6 +56,15 @@ target_link_libraries(unit_test
 )
 
 add_test(NAME unit_test COMMAND unit_test)
+
+# 稳态零分配回归：替换全局 operator new 计数，见 ADR-0015。
+# 无异常构建在上方已 return()，这里的 bad_alloc 需要异常语义。
+add_executable(async_noalloc_test async_noalloc_test.cpp)
+
+target_link_libraries(async_noalloc_test PRIVATE ylog)
+
+add_test(NAME async_noalloc COMMAND async_noalloc_test)
+set_tests_properties(async_noalloc PROPERTIES TIMEOUT 60)
 
 # default 保留名的 async-first 时序需要一个未被污染的 Registry：unit_test 是共享进程，
 # 其中的 default 槽位多半已经创建。这个可执行文件只跑这一组用例。

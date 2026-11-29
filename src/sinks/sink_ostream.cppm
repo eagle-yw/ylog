@@ -2,8 +2,8 @@ export module ylog:sink.ostream;
 
 import std;
 import :sink;
-import ylog_detail_errors;
-import ylog_detail_os;
+import :detail.errors;
+import :detail.os;
 
 namespace ylog {
 

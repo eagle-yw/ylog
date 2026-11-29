@@ -2,7 +2,7 @@ export module ylog:sink.file;
 
 import std;
 import :sink;
-import ylog_detail_errors;
+import :detail.errors;
 
 namespace ylog {
 

@@ -289,6 +289,35 @@ TEST(AsyncLoggerTest, BlocksProducerWhenQueueIsFull) {
     gate.release.release();
 }
 
+// 小容量 + 多生产者：notify_one 与半水位唤醒必须让每个生产者都能继续推进。
+// 丢唤醒会让 join 挂住，由 ctest 超时兜底。
+TEST(AsyncLoggerTest, ManyProducersOnSmallQueueAllDeliver) {
+    auto state = std::make_shared<AsyncRecordingSink::State>();
+    auto view = AsyncRecordingSink{state};
+    auto logger = ylog::AsyncLogger(
+        ylog::AsyncLoggerConfig{.name = "async-small-burst",
+                                .queue_capacity = 8,
+                                .sinks = ylog::make_sinks(ylog::AnySink{view, "%v"})});
+
+    constexpr auto thread_count = 8;
+    constexpr auto per_thread = 500;
+    auto pool = std::vector<std::jthread>{};
+    pool.reserve(thread_count);
+    for (auto tid = 0; tid < thread_count; ++tid) {
+        pool.emplace_back([&logger, tid] {
+            for (auto index = 0; index < per_thread; ++index) {
+                logger.info({}, "t{}-{}", tid, index);
+            }
+        });
+    }
+    for (auto& worker : pool) {
+        worker.join();
+    }
+    logger.flush();
+
+    EXPECT_EQ(view.snapshot().size(), thread_count * per_thread);
+}
+
 TEST(AsyncLoggerTest, OverrunOldestDropsOldestMessageAndReports) {
     auto state = std::make_shared<AsyncRecordingSink::State>();
     auto reports = ErrorReports{std::make_shared<ErrorReports::State>()};
@@ -625,27 +654,59 @@ TEST(AsyncLoggerTest, TransientSourceLocationIsCopiedForTheWorker) {
     auto entered = std::counting_semaphore<64>{0};
     auto release = std::counting_semaphore<64>{0};
 
-    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
-        .name = "async-source",
-        .sinks = ylog::make_sinks(
-            ylog::AnySink{GatedRecordingSink{state, &entered, &release}, "%v|%s|%!"})});
+    auto logger = ylog::AsyncLogger(
+        ylog::AsyncLoggerConfig{.name = "async-source",
+                                .sinks = ylog::make_sinks(ylog::AnySink{
+                                    GatedRecordingSink{state, &entered, &release}, "%v|%s|%!"})});
 
     logger.info({}, "a");
     ASSERT_TRUE(entered.try_acquire_for(std::chrono::milliseconds(1000)))
         << "worker 没有进入 write";
 
     {
-        auto file = std::string("dynamic_source.cpp");
-        auto function = std::string("dynamic_function");
-        logger.info(ylog::SourceLocation{file, 42, function}, "b");
-    }  // 来源字符串在这里销毁，worker 尚未处理这条消息
+        // 连续多条临时来源：staging→槽位→批次条目的多次 swap 之后，视图仍须指向副本。
+        for (auto index = 0; index < 4; ++index) {
+            auto file = std::format("dynamic_source_{}.cpp", index);
+            auto function = std::format("dynamic_function_{}", index);
+            logger.info(ylog::SourceLocation{file, 42, function}, "b{}", index);
+        }
+    }  // 来源字符串在这里销毁，worker 尚未处理这些消息
 
-    release.release(2);
+    release.release(5);
     logger.flush();
 
     auto lines = AsyncRecordingSink{state}.snapshot();
-    ASSERT_EQ(lines.size(), 2u);
-    EXPECT_EQ(lines[1], "b|dynamic_source.cpp|dynamic_function\n");
+    ASSERT_EQ(lines.size(), 5u);
+    for (auto index = std::size_t{0}; index < 4; ++index) {
+        EXPECT_EQ(lines[index + 1], std::format("b{}|dynamic_source_{}.cpp|dynamic_function_{}\n",
+                                                index, index, index));
+    }
+}
+
+// 长消息跨 staging→槽位→批次条目的缓冲互换后内容不变；超过保留上限的容量在投递后收缩。
+TEST(AsyncLoggerTest, LongMessagesRoundTripAcrossBufferSwaps) {
+    auto state = std::make_shared<AsyncRecordingSink::State>();
+    auto view = AsyncRecordingSink{state};
+
+    auto logger = ylog::AsyncLogger(
+        ylog::AsyncLoggerConfig{.name = "async-long",
+                                .queue_capacity = 8,
+                                .sinks = ylog::make_sinks(ylog::AnySink{view, "%v"})});
+
+    auto medium = std::string(500, 'm');
+    auto large = std::string(64 * 1024, 'L');
+    for (auto index = 0; index < 8; ++index) {
+        logger.info({}, "{}", medium);
+        logger.info({}, "{}", large);
+    }
+    logger.flush();
+
+    auto lines = view.snapshot();
+    ASSERT_EQ(lines.size(), 16u);
+    for (auto index = std::size_t{0}; index < lines.size(); index += 2) {
+        EXPECT_EQ(lines[index], medium + "\n");
+        EXPECT_EQ(lines[index + 1], large + "\n");
+    }
 }
 
 TEST(AsyncLoggerTest, FlushIsABarrierForEveryCallerUnderConcurrency) {
@@ -959,10 +1020,10 @@ TEST(AsyncLoggerTest, MutatedSourceLocationIsCopiedForTheWorker) {
     auto entered = std::counting_semaphore<64>{0};
     auto release = std::counting_semaphore<64>{0};
 
-    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
-        .name = "async-mutated-source",
-        .sinks = ylog::make_sinks(
-            ylog::AnySink{GatedRecordingSink{state, &entered, &release}, "%v|%s|%!"})});
+    auto logger = ylog::AsyncLogger(
+        ylog::AsyncLoggerConfig{.name = "async-mutated-source",
+                                .sinks = ylog::make_sinks(ylog::AnySink{
+                                    GatedRecordingSink{state, &entered, &release}, "%v|%s|%!"})});
 
     logger.info({}, "a");
     ASSERT_TRUE(entered.try_acquire_for(std::chrono::milliseconds(1000)))
@@ -1033,10 +1094,10 @@ struct OrderedGatedSink {
 TEST(AsyncLoggerTest, FlushOnTargetIsFrozenWhileNewMessagesArrive) {
     auto state = std::make_shared<OrderedGatedSink::State>();
     auto sink = OrderedGatedSink{state};
-    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
-        .name = "frozen-flush-on",
-        .queue_capacity = 8,
-        .sinks = ylog::make_sinks(ylog::AnySink{sink, "%v"})});
+    auto logger = ylog::AsyncLogger(
+        ylog::AsyncLoggerConfig{.name = "frozen-flush-on",
+                                .queue_capacity = 8,
+                                .sinks = ylog::make_sinks(ylog::AnySink{sink, "%v"})});
 
     logger.info({}, "a");  // flush_level 默认 Off：a 不产生目标
     // 让 worker 卡在 a 的 write 上，保证 b、c 在目标决策之前都已入队。
@@ -1130,10 +1191,10 @@ TEST(AsyncLoggerTest, EarlyExplicitFlushReturnsBeforeLaterBlockedWrite) {
 TEST(AsyncLoggerTest, AcceptsNonPowerOfTwoCapacity) {
     auto state = std::make_shared<AsyncRecordingSink::State>();
     auto view = AsyncRecordingSink{state};
-    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
-        .name = "async-cap-3",
-        .queue_capacity = 3,
-        .sinks = ylog::make_sinks(ylog::AnySink{view, "%v"})});
+    auto logger = ylog::AsyncLogger(
+        ylog::AsyncLoggerConfig{.name = "async-cap-3",
+                                .queue_capacity = 3,
+                                .sinks = ylog::make_sinks(ylog::AnySink{view, "%v"})});
 
     EXPECT_EQ(logger.queue_capacity(), 3u);
     EXPECT_EQ(logger.overflow_policy(), ylog::OverflowPolicy::Block);

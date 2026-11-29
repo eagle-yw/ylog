@@ -3,7 +3,7 @@ export module ylog:sink.stdout;
 import std;
 import :sink;
 import :sink.ostream;
-import ylog_detail_errors;
+import :detail.errors;
 
 namespace ylog {
 

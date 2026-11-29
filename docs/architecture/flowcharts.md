@@ -17,8 +17,8 @@ flowchart TD
     G -- "否" --> I["返回"]
     H --> I
 
-    D -- "AsyncLogger" --> J["std::format 生成拥有型文本"]
-    J --> K["构造 Message header<br/>移入 OwnedMessage"]
+    D -- "AsyncLogger" --> J["format_to 写 staging 缓冲"]
+    J --> K["attach Message header<br/>与槽位 swap 缓冲"]
     K --> L["QueueBarrier::admit"]
     L --> M{"入队结果"}
     M -- "成功 / 覆盖" --> N["通知 worker"]
@@ -79,7 +79,7 @@ flowchart TD
 
     C -- "OverrunOldest" --> G{"try_push 成功?"}
     G -- "是" --> PUSH
-    G -- "否" --> H["try_pop 摘掉最旧一条<br/>outcome = overran<br/>lost 逐条记录"]
+    G -- "否" --> H["try_evict 摘掉最旧一条<br/>outcome = overran<br/>lost 逐条记录"]
     H --> G
 
     C -- "DiscardNew" --> I{"try_push 成功?"}
