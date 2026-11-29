@@ -56,7 +56,7 @@ sequenceDiagram
 ## 2. 异步日志：入队
 
 `AsyncLogger::log` 与同步路径共用 `ylog:staging` 的 `produce`：文本用 `std::format_to`
-写进线程局部的 staging `OwnedMessage`，接上只带元信息的 `Message` header，再与队列
+写进线程局部的 staging `OwnedMessage`，接上只带元信息的 `MessageFields`，再与队列
 槽位互换文本缓冲。生产者不等待 sink 落盘。
 
 - staging 是线程局部的：同一线程重入 `log()`（formatter 或 `err_handler` 里再记一条）
@@ -456,6 +456,6 @@ stateDiagram-v2
 | --- | --- | --- |
 | `formatted` | thread_local `payload_buffer()` | `OwnedMessage::text_` |
 | `logger_name` | `BasicLogger::name_`（常驻） | 同一份常驻名字 |
-| `timestamp` | `Message` 构造点 | 生产者构造 header 时 |
-| `thread_id` | `Message` 构造点 | 生产者构造 header 时（`OwnedMessage::view()` 不重新捕获） |
+| `timestamp` | `Message` 构造点 | 生产者构造 `MessageFields` 时 |
+| `thread_id` | `Message` 构造点 | 生产者构造 `MessageFields` 时（`OwnedMessage::view()` 不重新捕获） |
 | `location` | 调用点 `SourceLocation` | 同左 |

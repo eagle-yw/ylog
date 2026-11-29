@@ -61,10 +61,13 @@ _Avoid_: 记录器实例、log object
 **AsyncLogger**：把 Message 入队、由工作线程投递给 Sink 的 Logger。
 _Avoid_: 异步记录器、async sink
 
+**诊断接缝**：公开面上只为测试与诊断存在的成员，不构成稳定接口，默认路径不读取：`Registry` 默认构造、`AsyncLoggerConfig::start_worker`、`AsyncLogger::pump()`、`pending_flush_requests()` 与 `diagnostics()`。生产代码不得依赖它们；新增同类成员必须先评审核准并在此登记。
+_Avoid_: 测试接口、debug API、后门
+
 **OverflowPolicy**：`AsyncLogger` 队列满时的处置方式，构造后不可变。`Block` 等待空位，`OverrunOldest` 覆盖最旧的一条，`DiscardNew` 丢弃新来的一条。
 _Avoid_: 背压策略、丢弃模式
 
-**ErrorHandler**：热路径失败的通知回调，形如 `std::function<void(std::string_view)>`；既是 `AsyncLogger` 的配置，也是各 Sink 配置结构体的 `err_handler`。入参是借用视图，只在调用期间有效。默认实现按 sink 各持一份约 1 秒的限频窗口。内置 sink 的 I/O 失败由 `detail::failure_reporter` 统一上报：构造期选定 `latch`（同一次故障只报一次，成功一次后复位）或 `every`（每次失败都报，频率交给 handler）。
+**ErrorHandler**：热路径失败的通知回调，形如 `std::function<void(std::string_view)>`；既是 `AsyncLogger` 的配置，也是各 Sink 配置结构体的 `err_handler`。入参是借用视图，只在调用期间有效。默认实现按 sink 各持一份约 1 秒的限频窗口。内置 sink 的 I/O 失败由 `detail::failure_reporter` 统一上报：构造期选定 `latch`（同一次故障只报一次，flush 或 reopen 成功后复位；写入成功只进了流缓冲，不算恢复）或 `every`（每次失败都报，频率交给 handler）。
 _Avoid_: 错误回调、日志回调
 
 **无锁环**：`AsyncLogger` 的队列实现。入队与出队各自 CAS 一个单调递增的位置计数器，位置本身就是消息序号；生产与消费的快路径不取互斥量，屏障/停止/等待另用一把锁。取代了早期「环形槽 + 惰性扩容」的存储形态。
@@ -76,7 +79,7 @@ _Avoid_: 序号、seq
 **准入**：生产者把一条消息交给队列的整个过程（`QueueBarrier::admit`），包括按 `OverflowPolicy` 等待空位、覆盖最旧或丢弃。它的耗时是交接成本的直接度量（诊断字段 `admit_ns`）。
 _Avoid_: 入队（只描述成功的那一支）、enqueue
 
-**Staging**：消息生产的共享前导，`ylog:staging` 里定义 `begin / attach / view / reclaim` 协议，两个 adapter：同步借用线程局部 payload，异步拥有线程局部 `OwnedMessage`。入队成功时异步 adapter 与队列槽位互换缓冲。同一线程重入 `log()`（例如 formatter 或 `err_handler` 里再记一条）会覆盖同一块缓冲，因此不受支持；该契约只在 staging 模块陈述。
+**Staging**：消息生产的共享前导，`ylog:staging` 定义生产端协议 `StagingSource`（`begin / attach`）与两个消费面：`BorrowedStaging`（+ `view / reclaim`，同步路径）与 `OwnedStaging`（+ `owned`，异步路径，入队时与队列槽位互换缓冲）。两个 adapter 分别是借用线程局部 payload 与拥有线程局部 `OwnedMessage`。同一线程重入 `log()`（例如 formatter 或 `err_handler` 里再记一条）会覆盖同一块缓冲，因此不受支持；该契约只在 staging 模块陈述。
 _Avoid_: 临时字符串、临时缓冲、scratch buffer
 
 **Timestamp**：一次时间戳捕获。`tsc != 0` 时是待换算的原始硬件周期计数，`tsc == 0` 时 `value` 已是墙钟。两种形态让 TSC 与直接取时的时钟共用同一个传递类型。

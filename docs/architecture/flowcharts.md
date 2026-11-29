@@ -18,7 +18,7 @@ flowchart TD
     H --> I
 
     D -- "AsyncLogger" --> J["format_to 写 staging 缓冲"]
-    J --> K["attach Message header<br/>与槽位 swap 缓冲"]
+    J --> K["attach MessageFields<br/>与槽位 swap 缓冲"]
     K --> L["QueueBarrier::admit"]
     L --> M{"入队结果"}
     M -- "成功 / 覆盖" --> N["通知 worker"]
@@ -48,7 +48,7 @@ flowchart TD
     I --> J
 
     D -- "AsyncLogger" --> K["std::format 生成文本"]
-    K --> L["Message header + OwnedMessage"]
+    K --> L["MessageFields + OwnedMessage"]
     L --> M["queue_.admit(...)"]
     M --> N{"admission.outcome"}
     N -- "enqueued" --> O["无上报"]

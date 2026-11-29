@@ -38,7 +38,7 @@ flowchart TB
 
     subgraph Core["共享核心"]
         BASE["BasicLogger 模板基类（公开）<br/>name / level / flush_level / sinks / clock"]
-        STAGING["detail::staging<br/>begin / attach / view / reclaim"]
+        STAGING["detail::staging<br/>begin / attach<br/>+ view / reclaim | owned"]
         SINKSET["detail::SinkSet<br/>顺序扇出 + 失败锁存"]
         ANYSINK["AnySink<br/>类型擦除 + formatter + 颜色"]
         FMT["Formatter / PatternFormatter"]
@@ -62,6 +62,7 @@ flowchart TB
     subgraph Support["内部支撑（实现分区，不导出）"]
         ERR["ylog:detail.errors<br/>fail_config / guard_call / failure_latch"]
         PLATFORM["ylog:detail.platform<br/>thread_id / pid / isatty / utc offset"]
+        FAILURE["ylog:sink.failure<br/>failure_reporter / failure_policy"]
         TARGET["ylog:sink.file.target<br/>路径 / 流 / 轮转顺序 / 重试"]
         LIFE["ylog:sink.file.lifecycle<br/>父目录 / 流打开 / 失败文案"]
     end
@@ -106,6 +107,9 @@ flowchart TB
     DAILY --> LIFE
     FILE --> ERR
     OSTREAM --> ERR
+    OSTREAM --> FAILURE
+    FILE --> FAILURE
+    TARGET --> FAILURE
     FMT --> ERR
     FMT --> PLATFORM
     MSG --> PLATFORM
@@ -142,10 +146,12 @@ flowchart BT
     MESSAGE["ylog:message"]
     FORMATTER["ylog:formatter"]
     SINK["ylog:sink"]
+    FAILURE["ylog:sink.failure"]
     OSTREAM["ylog:sink.ostream"]
     STDOUT["ylog:sink.stdout"]
     FILE["ylog:sink.file"]
     LIFE["ylog:sink.file.lifecycle"]
+    TARGET["ylog:sink.file.target"]
     ROT["ylog:sink.file.rotating"]
     DAILY["ylog:sink.file.daily"]
     CALLBACK["ylog:sink.callback"]
@@ -167,12 +173,26 @@ flowchart BT
     FORMATTER --> MESSAGE
     FORMATTER --> CLOCK
     SINK --> FORMATTER
+    FAILURE --> SINK
     OSTREAM --> SINK
+    OSTREAM --> FAILURE
     STDOUT --> OSTREAM
     FILE --> SINK
+    FILE --> FAILURE
+    FILE --> TARGET
     LIFE --> SINK
+    LIFE --> FAILURE
+    TARGET --> SINK
+    TARGET --> LIFE
+    TARGET --> FAILURE
+    ROT --> SINK
+    ROT --> FAILURE
     ROT --> LIFE
+    ROT --> TARGET
+    DAILY --> SINK
+    DAILY --> FAILURE
     DAILY --> LIFE
+    DAILY --> TARGET
     DAILY --> CLOCK
     CALLBACK --> SINK
     RING --> SINK
@@ -194,6 +214,7 @@ flowchart BT
     REGISTRY --> STDOUT
     LOGGING --> LOGGER
     LOGGING --> REGISTRY
+    FACADE --> BASE
     FACADE --> LOGGING
     FACADE --> REGISTRY
     FACADE --> ASYNC
@@ -213,8 +234,9 @@ flowchart BT
 依赖保持单向：`level` / `clock.types` → `message` → `formatter` → `sink` → `logger.base` →
 `logger` / `async` → `registry` → `logging`。`staging` 只被 `logger` / `async` 使用；
 `clock` 是实现分区，只被 `formatter`、`logger.base` 与按日 sink 使用；公开面只导出
-`clock.types`。`logging` 单独成区是为了避免 `registry` 与 `logger` 的分区循环
-（`default_logger()` 需要同时用到两者）。
+`clock.types`。sink 家族内部，`sink.failure` / `sink.file.lifecycle` 是最底层支撑，
+`sink.file.target` 同时依赖两者，三个文件 sink 再依赖 target。`logging` 单独成区是为了
+避免 `registry` 与 `logger` 的分区循环（`default_logger()` 需要同时用到两者）。
 
 ## 4. 核心类型职责
 
@@ -274,7 +296,8 @@ flowchart LR
 
 - 每个 `AsyncLogger` 独占一个 `std::jthread`，线程数随组件数增长。测试/诊断可把
   `AsyncLoggerConfig::start_worker` 设为 false，用 `pump()` 在调用线程同步驱动，
-  队列、结算与 flush 语义不变。
+  队列、结算与 flush 语义不变。这些成员与 `Registry` 默认构造、`pending_flush_requests()`、
+  `diagnostics()` 同属「诊断接缝」：默认路径不读取，不构成稳定接口（见 `GLOSSARY.md`）。
 - 队列有界，容量与溢出策略在构造期固定。队列里只有消息，flush 不占槽位。
 - 生产者只做格式化（写入复用的 staging 缓冲）、swap 入队与锁外上报，不等待落盘。
 - 工作线程把整条循环交给 `QueueBarrier::run(deliver, flush_sinks)`：队列自己取批、结算，
