@@ -141,11 +141,11 @@ public:
     }
 
     // 写一行；失败时上报并返回 false，调用方据此跳过与写入绑定的后续动作
-    // （大小累加、按日保留）。
+    // （大小累加、按日保留）。成功不在这里复位锁存：写入成功可能只是进了缓冲，
+    // 真正的恢复判据是 flush 成功。
     auto write(std::string_view line) -> bool {
         stream_.write(line.data(), static_cast<std::streamsize>(line.size()));
         if (stream_) {
-            reporter_.reset();
             return true;
         }
         stream_.clear();
