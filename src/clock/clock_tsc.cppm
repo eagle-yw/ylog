@@ -19,7 +19,7 @@ module ylog:clock.tsc;
 import std;
 import :clock.types;
 
-namespace ylog::detail::tsc {
+namespace ylog::detail {
 
 #if defined(YLOG_TSC_CLOCK)
 
@@ -212,4 +212,4 @@ public:
     auto now() -> Timestamp override { return capture(); }
 };
 
-}  // namespace ylog::detail::tsc
+}  // namespace ylog::detail

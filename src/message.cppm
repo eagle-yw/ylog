@@ -3,7 +3,7 @@ export module ylog:message;
 import std;
 import :level;
 import :clock.types;
-import :detail.os;
+import :detail.platform;
 
 namespace ylog {
 
@@ -152,7 +152,7 @@ public:
           location_(location),
           formatted_(formatted),
           timestamp_(timestamp),
-          thread_id_(ylog_detail_os::thread_id()) {}
+          thread_id_(ylog::detail::platform::thread_id()) {}
 
     // 显式墙钟时间：固定时间用例与 pattern oracle 使用。
     Message(Level level,

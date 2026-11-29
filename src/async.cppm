@@ -44,11 +44,11 @@ auto notify_lost(const Admission& admitted, const ErrorHandler& handler) -> void
         return;
     }
     if (admitted.first_lost) {
-        ylog_detail_errors::safe_err_handler(handler,
-                                             describe_loss(admitted.result, *admitted.first_lost));
+        ylog::detail::errors::safe_err_handler(
+            handler, describe_loss(admitted.result, *admitted.first_lost));
     }
     for (const auto& text : admitted.extra_lost) {
-        ylog_detail_errors::safe_err_handler(handler, describe_loss(admitted.result, text));
+        ylog::detail::errors::safe_err_handler(handler, describe_loss(admitted.result, text));
     }
 }
 
@@ -58,7 +58,7 @@ auto notify_lost(const Admission& admitted, const ErrorHandler& handler) -> void
 // 那里不能写 detail 限定名，所以把构造收进这个公开函数。实体在 `detail::errors`，
 // 与各 sink 配置结构体的默认值共用同一份实现。
 export auto default_error_handler() -> ErrorHandler {
-    return ylog_detail_errors::make_default_err_handler();
+    return ylog::detail::errors::make_default_err_handler();
 }
 
 // 字段顺序即指定初始化的书写顺序：sinks 放最后，调用方按名字、队列、handler 的顺序
@@ -190,7 +190,7 @@ private:
     // 配置期校验。在工作线程启动之前完成：构造失败不会留下半个组件（Registry 依赖）。
     static auto make_queue(std::size_t capacity, OverflowPolicy policy) -> detail::QueueBarrier {
         if (capacity == 0) {
-            ylog_detail_errors::fail_config<std::invalid_argument>("queue_capacity 必须大于 0");
+            ylog::detail::errors::fail_config<std::invalid_argument>("queue_capacity 必须大于 0");
         }
         switch (policy) {
             case OverflowPolicy::Block:
@@ -198,14 +198,14 @@ private:
             case OverflowPolicy::DiscardNew:
                 break;  // 已知策略：队列在准入路径上直接分派
             default:
-                ylog_detail_errors::fail_config<std::invalid_argument>("未知的 overflow_policy");
+                ylog::detail::errors::fail_config<std::invalid_argument>("未知的 overflow_policy");
         }
         return detail::QueueBarrier(capacity, policy);
     }
 
     auto report(std::string text) -> void {
         if (err_handler_) {
-            ylog_detail_errors::safe_err_handler(err_handler_, text);
+            ylog::detail::errors::safe_err_handler(err_handler_, text);
         }
     }
 

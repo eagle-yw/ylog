@@ -14,7 +14,7 @@ namespace detail {
 inline constexpr std::string_view rotating_sink_name{"rotating file sink"};
 
 inline auto fail_rotating_config(std::string_view reason) -> void {
-    ylog_detail_errors::fail_config(std::format("RotatingFileSink: {}", reason));
+    ylog::detail::errors::fail_config(std::format("RotatingFileSink: {}", reason));
 }
 
 inline auto backup_path(const std::string& filename, std::size_t index) -> std::filesystem::path {
@@ -31,7 +31,7 @@ export struct RotatingFileConfig {
     std::size_t max_files{7};
     bool rotate_on_open{false};
     bool truncate_on_open{false};
-    ErrorHandler err_handler{ylog_detail_errors::make_default_err_handler()};
+    ErrorHandler err_handler{ylog::detail::errors::make_default_err_handler()};
 };
 
 namespace detail {

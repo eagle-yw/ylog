@@ -8,7 +8,7 @@ module ylog:detail.errors;
 
 import std;
 
-namespace ylog_detail_errors {
+namespace ylog::detail::errors {
 
 inline constexpr bool exceptions_enabled =
 #ifdef YLOG_NO_EXCEPTIONS
@@ -137,4 +137,4 @@ auto guard_call(Action&& action, OnFailure&& on_failure) -> bool {
     }
 }
 
-}  // namespace ylog_detail_errors
+}  // namespace ylog::detail::errors

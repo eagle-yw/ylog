@@ -9,7 +9,7 @@ namespace ylog {
 namespace detail {
 
 inline auto fail_file_config(std::string_view reason) -> void {
-    ylog_detail_errors::fail_config(std::format("FileSink: {}", reason));
+    ylog::detail::errors::fail_config(std::format("FileSink: {}", reason));
 }
 
 inline auto open_file_stream(const std::string& filename, bool truncate) -> std::ofstream {
@@ -27,7 +27,7 @@ inline auto open_file_stream(const std::string& filename, bool truncate) -> std:
 export struct FileConfig {
     std::string filename;
     bool truncate_on_open{false};
-    ErrorHandler err_handler{ylog_detail_errors::make_default_err_handler()};
+    ErrorHandler err_handler{ylog::detail::errors::make_default_err_handler()};
 };
 
 namespace detail {
@@ -83,14 +83,14 @@ private:
         if (!latch_.enter_failure()) {
             return;
         }
-        ylog_detail_errors::safe_err_handler(
+        ylog::detail::errors::safe_err_handler(
             config_.err_handler,
             std::format("file sink {} failed for '{}'", operation, config_.filename));
     }
 
     FileConfig config_;
     std::ofstream stream_;
-    ylog_detail_errors::failure_latch latch_;
+    ylog::detail::errors::failure_latch latch_;
 };
 
 }  // namespace ylog

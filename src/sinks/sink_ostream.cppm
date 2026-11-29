@@ -3,7 +3,7 @@ export module ylog:sink.ostream;
 import std;
 import :sink;
 import :detail.errors;
-import :detail.os;
+import :detail.platform;
 
 namespace ylog {
 
@@ -20,16 +20,16 @@ inline auto resolve_color_mode(ColorMode mode, bool attached_to_terminal) -> Col
 // 只有 std::cout / std::cerr 能可靠判定终端；其余 stream（含 ostringstream）一律按非终端处理。
 inline auto stream_is_terminal(std::ostream& stream) -> bool {
     if (&stream == &std::cout) {
-        return ylog_detail_os::stdout_is_tty();
+        return ylog::detail::platform::stdout_is_tty();
     }
     if (&stream == &std::cerr) {
-        return ylog_detail_os::stderr_is_tty();
+        return ylog::detail::platform::stderr_is_tty();
     }
     return false;
 }
 
 inline auto fail_ostream_config(std::string_view reason) -> void {
-    ylog_detail_errors::fail_config(std::format("OstreamSink: {}", reason));
+    ylog::detail::errors::fail_config(std::format("OstreamSink: {}", reason));
 }
 
 }  // namespace detail
@@ -38,7 +38,7 @@ inline auto fail_ostream_config(std::string_view reason) -> void {
 export struct OstreamConfig {
     std::ostream* stream{nullptr};
     ColorMode color{ColorMode::Never};
-    ErrorHandler err_handler{ylog_detail_errors::make_default_err_handler()};
+    ErrorHandler err_handler{ylog::detail::errors::make_default_err_handler()};
 };
 
 // 输出到调用方给定的 ostream。实现 Sink 概念；stderr 变体由 OstreamSink{&std::cerr} 表达。
@@ -80,13 +80,13 @@ private:
         if (!latch_.enter_failure()) {
             return;
         }
-        ylog_detail_errors::safe_err_handler(config_.err_handler,
-                                             std::format("ostream {} failed", operation));
+        ylog::detail::errors::safe_err_handler(config_.err_handler,
+                                               std::format("ostream {} failed", operation));
     }
 
     OstreamConfig config_;
     ColorMode color_{ColorMode::Never};
-    ylog_detail_errors::failure_latch latch_;
+    ylog::detail::errors::failure_latch latch_;
 };
 
 }  // namespace ylog

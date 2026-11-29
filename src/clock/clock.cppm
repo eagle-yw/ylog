@@ -15,7 +15,7 @@ namespace ylog {
 // ylog:clock.types 中声明的公开换算入口。tsc 为零表示捕获时已经换算好
 // （System / User / TSC 回退）；真实换算留在本实现分区的 tsc 里。
 auto resolve(Timestamp timestamp) noexcept -> std::chrono::system_clock::time_point {
-    return timestamp.is_tsc() ? detail::tsc::resolve_tsc(timestamp.tsc) : timestamp.value;
+    return timestamp.is_tsc() ? detail::resolve_tsc(timestamp.tsc) : timestamp.value;
 }
 
 namespace detail {
@@ -24,19 +24,19 @@ namespace detail {
 auto make_clock(ClockSpec spec) -> std::unique_ptr<TimestampClock> {
     switch (spec.source()) {
         case ClockSourceType::Tsc:
-            return std::make_unique<tsc::TscClock>();
+            return std::make_unique<TscClock>();
         case ClockSourceType::System:
             return std::make_unique<SystemClock>();
         case ClockSourceType::User:
             return std::make_unique<UserClock>(*spec.user());
     }
-    ylog_detail_errors::fail_config<std::invalid_argument>("未知的 ClockSourceType");
+    ylog::detail::errors::fail_config<std::invalid_argument>("未知的 ClockSourceType");
     return nullptr;  // 不可达
 }
 
 // 给不是 Message 的调用方（按日 sink、formatter 初始化）直接取墙钟。
 // TSC 实现只在模块内部可见，这里是唯一的取时入口。
-auto now() noexcept -> std::chrono::system_clock::time_point { return resolve(tsc::capture()); }
+auto now() noexcept -> std::chrono::system_clock::time_point { return resolve(capture()); }
 
 }  // namespace detail
 }  // namespace ylog

@@ -67,7 +67,7 @@ public:
         : source_(source),
           user_(user) {
         if (source_ == ClockSourceType::User && user_ == nullptr) {
-            ylog_detail_errors::fail_config<std::invalid_argument>(
+            ylog::detail::errors::fail_config<std::invalid_argument>(
                 "ClockSourceType::User 需要提供 UserClockSource");
         }
     }

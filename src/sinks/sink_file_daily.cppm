@@ -5,7 +5,7 @@ import :sink;
 import :sink.file.lifecycle;
 import :clock;
 import :detail.errors;
-import :detail.os;
+import :detail.platform;
 
 namespace ylog {
 
@@ -16,14 +16,14 @@ namespace detail {
 inline constexpr std::string_view daily_sink_name{"daily file sink"};
 
 inline auto fail_daily_config(std::string_view reason) -> void {
-    ylog_detail_errors::fail_config(std::format("DailyFileSink: {}", reason));
+    ylog::detail::errors::fail_config(std::format("DailyFileSink: {}", reason));
 }
 
 inline auto daily_path(const std::string& filename, std::chrono::system_clock::time_point now)
     -> std::filesystem::path {
     auto path = std::filesystem::path(filename);
     auto [stem, extension] = split_stem_and_extension(filename);
-    auto value = ylog_detail_os::localtime(std::chrono::system_clock::to_time_t(now));
+    auto value = ylog::detail::platform::localtime(std::chrono::system_clock::to_time_t(now));
     auto date =
         std::format("{:04d}-{:02d}-{:02d}", value.tm_year + 1900, value.tm_mon + 1, value.tm_mday);
     return path.parent_path() / std::format("{}_{}{}", stem, date, extension);
@@ -31,7 +31,7 @@ inline auto daily_path(const std::string& filename, std::chrono::system_clock::t
 
 inline auto next_midnight(std::chrono::system_clock::time_point now)
     -> std::chrono::system_clock::time_point {
-    auto value = ylog_detail_os::localtime(std::chrono::system_clock::to_time_t(now));
+    auto value = ylog::detail::platform::localtime(std::chrono::system_clock::to_time_t(now));
     value.tm_hour = 0;
     value.tm_min = 0;
     value.tm_sec = 0;
@@ -58,7 +58,7 @@ export struct DailyFileConfig {
     std::string filename;
     std::size_t max_files{7};
     bool truncate_on_open{false};
-    ErrorHandler err_handler{ylog_detail_errors::make_default_err_handler()};
+    ErrorHandler err_handler{ylog::detail::errors::make_default_err_handler()};
     std::function<std::chrono::system_clock::time_point()> clock{default_daily_clock()};
 };
 

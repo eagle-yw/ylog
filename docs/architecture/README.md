@@ -60,7 +60,7 @@ flowchart TB
 
     subgraph Support["内部支撑（实现分区，不导出）"]
         ERR["ylog:detail.errors<br/>fail_config / guard_call / failure_latch"]
-        OS["ylog:detail.os<br/>thread_id / pid / isatty / utc offset"]
+        PLATFORM["ylog:detail.platform<br/>thread_id / pid / isatty / utc offset"]
         LIFE["ylog:sink.file.lifecycle<br/>父目录 / 流打开 / 失败文案"]
     end
 
@@ -101,8 +101,8 @@ flowchart TB
     FILE --> ERR
     OSTREAM --> ERR
     FMT --> ERR
-    FMT --> OS
-    MSG --> OS
+    FMT --> PLATFORM
+    MSG --> PLATFORM
 ```
 
 要点：
@@ -117,7 +117,7 @@ flowchart TB
 ## 3. 模块依赖图
 
 箭头表示 `import` 方向（A → B 表示 A 依赖 B）。为避免连线过多，省略了各层到
-`ylog:detail.errors` / `ylog:detail.os` 的支撑依赖。
+`ylog:detail.errors` / `ylog:detail.platform` 的支撑依赖。
 
 ```mermaid
 flowchart BT

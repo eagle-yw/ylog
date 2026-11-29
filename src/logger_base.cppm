@@ -39,7 +39,7 @@ public:
     }
     auto set_sink_formatter(std::size_t index, std::unique_ptr<Formatter> formatter) -> void {
         if (!formatter) {
-            ylog_detail_errors::fail_config<std::invalid_argument>(
+            ylog::detail::errors::fail_config<std::invalid_argument>(
                 "set_sink_formatter 需要一个非空的 formatter");
         }
         sinks_.set_formatter(index, std::move(formatter));
@@ -57,7 +57,7 @@ public:
     // 空入参先判：这是调用方违约，在唯一入口处拒绝。
     auto set_formatter(std::unique_ptr<Formatter> formatter) -> void {
         if (!formatter) {
-            ylog_detail_errors::fail_config<std::invalid_argument>(
+            ylog::detail::errors::fail_config<std::invalid_argument>(
                 "set_formatter 需要一个非空的 formatter");
         }
         sinks_.set_formatter(*formatter);

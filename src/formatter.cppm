@@ -10,7 +10,7 @@ import :level;
 import :message;
 import :clock;
 import :detail.errors;
-import :detail.os;
+import :detail.platform;
 
 namespace ylog {
 
@@ -325,7 +325,7 @@ public:
 
 private:
     auto format_value(const Message&, render_context&, std::string& dest) const -> void override {
-        append_int(dest, ylog_detail_os::process_id());
+        append_int(dest, ylog::detail::platform::process_id());
     }
 };
 
@@ -522,7 +522,7 @@ public:
 private:
     auto format_value(const Message&, render_context& ctx, std::string& dest) const
         -> void override {
-        auto total_minutes = ylog_detail_os::utc_offset_minutes(ctx.time);
+        auto total_minutes = ylog::detail::platform::utc_offset_minutes(ctx.time);
         auto negative = total_minutes < 0;
         if (negative) {
             total_minutes = -total_minutes;
@@ -1010,7 +1010,7 @@ public:
     virtual ~Formatter() = default;
     virtual auto format(const Message& message, std::string& dest) -> void = 0;
     virtual auto set_pattern(std::string_view) -> void {
-        ylog_detail_errors::fail_config(
+        ylog::detail::errors::fail_config(
             "this Formatter does not support set_pattern; use PatternFormatter or inject a "
             "replacement");
     }
@@ -1048,12 +1048,12 @@ public:
     template <PatternFlag T>
     auto add_flag(char flag, T handler) -> void {
         if (custom_flags_.contains(flag)) {
-            ylog_detail_errors::fail_config(
+            ylog::detail::errors::fail_config(
                 std::format("duplicate custom pattern flag '{}'", flag));
         }
         custom_flags_.emplace(
             flag, std::make_unique<detail::custom_flag_holder_model<T>>(std::move(handler)));
-        if constexpr (ylog_detail_errors::exceptions_enabled) {
+        if constexpr (ylog::detail::errors::exceptions_enabled) {
             try {
                 recompile_();
             } catch (...) {
@@ -1083,8 +1083,8 @@ public:
             auto secs =
                 std::chrono::duration_cast<std::chrono::seconds>(timestamp.time_since_epoch());
             if (!last_log_secs_ || secs != *last_log_secs_) {
-                cached_tm_ =
-                    ylog_detail_os::localtime(std::chrono::system_clock::to_time_t(timestamp));
+                cached_tm_ = ylog::detail::platform::localtime(
+                    std::chrono::system_clock::to_time_t(timestamp));
                 last_log_secs_ = secs;
             }
             ctx.time = cached_tm_;

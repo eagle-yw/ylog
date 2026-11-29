@@ -102,7 +102,7 @@ public:
           formatter_(std::move(formatter)) {
         // 空 formatter 会让 write / pattern 空解引用；与 set_formatter 一样在入口拒绝。
         if (!formatter_) {
-            ylog_detail_errors::fail_config<std::invalid_argument>(
+            ylog::detail::errors::fail_config<std::invalid_argument>(
                 "AnySink requires a non-null formatter");
         }
     }
@@ -160,7 +160,7 @@ public:
     // 空 formatter 会让 write / pattern 空解引用，因此在唯一入口处就拒绝。
     auto set_formatter(std::unique_ptr<Formatter> formatter) -> void {
         if (!formatter) {
-            ylog_detail_errors::fail_config<std::invalid_argument>(
+            ylog::detail::errors::fail_config<std::invalid_argument>(
                 "set_formatter requires a formatter");
         }
         std::lock_guard lock(formatter_mutex_);
@@ -272,7 +272,7 @@ public:
     auto write(const Message& message, OnFailure&& on_failure) -> void {
         for (auto index = std::size_t{0}; index < sinks_.size(); ++index) {
             auto failure = std::string{};
-            auto delivered = ylog_detail_errors::guard_call(
+            auto delivered = ylog::detail::errors::guard_call(
                 [this, index, &message] { sinks_[index].write(message); },
                 [&failure](std::string_view why) { failure = std::string(why); });
             if (delivered) {
@@ -297,7 +297,7 @@ public:
     template <typename OnFailure>
     auto flush(OnFailure&& on_failure) -> void {
         for (auto& sink : sinks_) {
-            ylog_detail_errors::guard_call([&sink] { sink.flush(); }, on_failure);
+            ylog::detail::errors::guard_call([&sink] { sink.flush(); }, on_failure);
         }
     }
 
@@ -305,7 +305,7 @@ private:
     // 下标入口：越界是调用方违约，与其它配置错误一样在入口报告。
     auto at(std::size_t index) -> AnySink& {
         if (index >= sinks_.size()) {
-            ylog_detail_errors::fail_config<std::invalid_argument>(
+            ylog::detail::errors::fail_config<std::invalid_argument>(
                 std::format("sink 下标越界: {}（共 {} 个）", index, sinks_.size()));
         }
         return sinks_[index];
@@ -313,14 +313,15 @@ private:
 
     auto at(std::size_t index) const -> const AnySink& {
         if (index >= sinks_.size()) {
-            ylog_detail_errors::fail_config<std::invalid_argument>(
+            ylog::detail::errors::fail_config<std::invalid_argument>(
                 std::format("sink 下标越界: {}（共 {} 个）", index, sinks_.size()));
         }
         return sinks_[index];
     }
 
     std::vector<AnySink> sinks_;
-    std::vector<ylog_detail_errors::failure_latch> failing_;  // 与 sinks_ 等长，逐 sink 的上报锁存
+    std::vector<ylog::detail::errors::failure_latch>
+        failing_;  // 与 sinks_ 等长，逐 sink 的上报锁存
 };
 
 }  // namespace detail

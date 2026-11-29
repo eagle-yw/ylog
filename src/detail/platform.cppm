@@ -17,11 +17,11 @@ module;
 #endif
 
 // 实现分区（不带 export）：只在模块内部可见，不由 ylog 主模块导出。
-module ylog:detail.os;
+module ylog:detail.platform;
 
 import std;
 
-namespace ylog_detail_os {
+namespace ylog::detail::platform {
 
 // 线程 id（%t）：与 spdlog 的 os::thread_id() 一致，Linux 上取内核 TID，
 // 可与 ps -T/top -H 对照；异步 sink 因此报告生产者线程而不是工作线程。
@@ -100,4 +100,4 @@ auto stderr_is_tty() -> bool {
 #endif
 }
 
-}  // namespace ylog_detail_os
+}  // namespace ylog::detail::platform

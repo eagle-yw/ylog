@@ -10,7 +10,7 @@ namespace ylog {
 // pattern 自带。
 export struct CallbackConfig {
     std::function<void(std::string_view)> fn;
-    ErrorHandler err_handler{ylog_detail_errors::make_default_err_handler()};
+    ErrorHandler err_handler{ylog::detail::errors::make_default_err_handler()};
 };
 
 // 把行交给调用方提供的函数。实现 Sink 概念。
@@ -23,13 +23,13 @@ public:
     explicit CallbackSink(CallbackConfig config)
         : config_(std::move(config)) {
         if (!config_.fn) {
-            ylog_detail_errors::fail_config<std::invalid_argument>(
+            ylog::detail::errors::fail_config<std::invalid_argument>(
                 "CallbackSink: fn must not be empty");
         }
     }
 
     auto write(std::string_view line) -> void {
-        ylog_detail_errors::guard_call([this, line] { config_.fn(line); }, config_.err_handler);
+        ylog::detail::errors::guard_call([this, line] { config_.fn(line); }, config_.err_handler);
     }
 
 private:

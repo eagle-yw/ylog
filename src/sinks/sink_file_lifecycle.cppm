@@ -50,7 +50,7 @@ inline auto report_io_failure(std::string_view sink,
                               const std::filesystem::path& path,
                               std::string_view reason) -> void {
     auto message = std::format("{} {} failed for '{}': {}", sink, operation, path.string(), reason);
-    ylog_detail_errors::safe_err_handler(handler, message);
+    ylog::detail::errors::safe_err_handler(handler, message);
 }
 
 // 配置期失败的出口：各 sink 的 fail_*_config，负责加自己的类型前缀。

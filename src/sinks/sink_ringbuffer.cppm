@@ -15,7 +15,7 @@ public:
     explicit RingBufferStore(std::size_t capacity)
         : capacity_(capacity) {
         if (capacity_ == 0) {
-            ylog_detail_errors::fail_config<std::invalid_argument>(
+            ylog::detail::errors::fail_config<std::invalid_argument>(
                 "RingBufferStore: capacity must be greater than 0");
         }
     }

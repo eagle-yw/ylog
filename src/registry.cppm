@@ -51,7 +51,7 @@ public:
             // 保留名只接受空配置：初始 sink 集合与级别都由 default_logger() 定型，外部指定
             // 即违约。级别改走 set_level(default_logger_name, …)，不在这里静默丢弃。
             if (!config.sinks.empty() || config.level != Level::Info) {
-                ylog_detail_errors::fail_config<std::invalid_argument>(
+                ylog::detail::errors::fail_config<std::invalid_argument>(
                     "default 的配置由 default_logger() 定型（一个 StdoutSink、Info 级），"
                     "不能经 create 指定；改级别请用 set_level");
             }
@@ -61,7 +61,7 @@ public:
         auto name = config.name;
         if (auto it = entries_.find(name); it != entries_.end()) {
             if (it->second.asynchronous) {
-                ylog_detail_errors::fail_config<std::invalid_argument>(
+                ylog::detail::errors::fail_config<std::invalid_argument>(
                     std::format("logger 名称已被异步组件占用: {}", name));
             }
             if (it->second.synchronous) {
@@ -94,12 +94,12 @@ public:
         // 「名字是否已占用」会放行；此后 drop("default") 恒 false、drop_all() 跳过它，
         // 这个异步组件就再也摘不掉、排不空。
         if (DefaultSlot::is_reserved(name)) {
-            ylog_detail_errors::fail_config<std::invalid_argument>(
+            ylog::detail::errors::fail_config<std::invalid_argument>(
                 "default 是保留名，只能作为同步 logger 经 default_logger() 获得");
         }
         std::lock_guard lock(mutex_);
         if (auto it = entries_.find(name); it != entries_.end() && it->second.occupied()) {
-            ylog_detail_errors::fail_config<std::invalid_argument>(
+            ylog::detail::errors::fail_config<std::invalid_argument>(
                 std::format("logger 名称已被占用: {}", name));
         }
         config.name = name;
@@ -249,7 +249,7 @@ private:
                 // 由本函数以同步 Logger 填充。保留这条分支，让绕过策略的改动立刻响亮失败，
                 // 而不是静默返回空指针。
                 if (!it->second.synchronous) {
-                    ylog_detail_errors::fail_config<std::invalid_argument>(
+                    ylog::detail::errors::fail_config<std::invalid_argument>(
                         "default 槽位被非同步组件占用：保留名只能经 Registry::default_logger() "
                         "创建");
                 }
