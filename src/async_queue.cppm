@@ -129,34 +129,6 @@ struct Admission {
     }
 };
 
-// 工作线程的下一步：唯一判定「该投递、该落盘、还是该退出」的地方。
-// deliver 只交出一批消息——消息本身由调用方提供的缓冲承接，这样每批只分配一次、
-// 也不在锁内销毁上一批；flush 带出待结算的目标。两种后续动作都在锁外进行：
-// flush 完成后由 note_flushed 回报，投递结果则由下一次 next_work 在入口处结算。
-struct Work {
-    enum class Kind {
-        deliver,
-        flush,
-        finished,
-    };
-
-    Kind kind = Kind::finished;
-    std::size_t target = 0;  // flush：待结算的落盘目标
-    std::size_t count = 0;   // deliver：本批实际认领的条数
-};
-
-// flush() 的入口判定：目标之内已全部落盘、工作线程还在、或工作线程已退出。
-struct BarrierRequest {
-    enum class Kind {
-        satisfied,
-        wait,
-        worker_gone,
-    };
-
-    Kind kind = Kind::satisfied;
-    std::size_t target = 0;
-};
-
 inline constexpr bool diagnostics_enabled =
 #if defined(YLOG_ASYNC_DIAGNOSTICS)
     true;
@@ -208,8 +180,7 @@ public:
     // 一次出队的上限：把「每条一次交接」摊薄成「每批一次」。
     // 64 是折中——交接成本降到 1/64；flush_on 的落盘仍被屏障目标截断（见 next_work），
     // 不额外推迟；停机排空只多走一趟循环。改动这个值要重跑 bench_async。
-    static constexpr std::size_t max_batch{64};
-
+    //
     // 批次条目与槽位保留的文本容量上限见 detail::max_retained_text_capacity。
 
     // 生产者的唯一入口。Block 在内部等空位，另外两种当场决定后果。
@@ -218,16 +189,48 @@ public:
     // 生产者不等落盘、不占槽位，与 flush() 共用同一套结算点。
     auto admit(OwnedMessage& message, bool flush_on_arrival) -> Admission;
 
-    // 工作线程的唯一判定点。返回 flush 时调用方落盘后须 note_flushed，
-    // 返回 deliver 时按 Work::count 投递 batch 的前 count 条，再调一次本函数
-    // （投递结果在入口结算）；返回 finished 时停止完成已记账并唤醒所有等待者。
-    // batch 一次分配、跨批保留：认领时与槽位互换缓冲，条目本身不销毁。
-    auto next_work(std::array<OwnedMessage, max_batch>& batch) -> Work;
-    auto note_flushed(std::size_t target) -> void;
+    // 工作线程入口：队列自己驱动「取批 → 投递 → 结算」的循环，调用方只提供两条动作。
+    // deliver 收一条已认领的消息，视图只在调用期间有效；flush_sinks 负责把 sink 落盘。
+    // 批数组、结算点、flush 回报都是 implementation，状态机不再跨文件展开。
+    template <typename Deliver, typename Flush>
+    auto run(Deliver&& deliver, Flush&& flush_sinks) -> void {
+        auto batch = std::array<OwnedMessage, max_batch>{};
+        for (;;) {
+            auto step = next_work(batch);
+            switch (step.kind) {
+                case Work::Kind::deliver:
+                    for (auto index = std::size_t{0}; index < step.count; ++index) {
+                        deliver(batch[index].view());
+                        // 长消息不保留容量，避免内存随最大消息放大。
+                        batch[index].shrink_if_large();
+                    }
+                    break;
+                case Work::Kind::flush:
+                    flush_sinks();
+                    note_flushed(step.target);
+                    break;
+                case Work::Kind::finished:
+                    return;
+            }
+        }
+    }
 
-    // 屏障：arm 决定这次 flush 等什么，await 等它结清。
-    auto arm_barrier() -> BarrierRequest;
-    auto await_barrier(std::size_t target) -> void;
+    // 处理屏障：目标之内已结清则立即返回；工作线程已退出时由调用方自己落盘。
+    // 「登记 → 等待 → 结算」的判定都在队列内部，调用方只提供 flush 动作。
+    template <typename Flush>
+    auto flush(Flush&& flush_sinks) -> void {
+        auto request = arm_barrier();
+        switch (request.kind) {
+            case BarrierRequest::Kind::satisfied:
+                return;
+            case BarrierRequest::Kind::worker_gone:
+                flush_sinks();
+                return;
+            case BarrierRequest::Kind::wait:
+                await_barrier(request.target);
+                return;
+        }
+    }
 
     // 测试/诊断接缝：已登记、尚未结算的显式 flush 目标数。不参与热路径，也不构成
     // 稳定接口；用来确定性地观察「请求已登记」。
@@ -255,6 +258,48 @@ public:
     auto begin_stop() -> void;
 
 private:
+    // 一次出队的上限，仅 implementation 使用。
+    static constexpr std::size_t max_batch{64};
+
+    // 工作线程的下一步：唯一判定「该投递、该落盘、还是该退出」的地方。
+    // deliver 只交出一批消息——消息本身由队列自己的批缓冲承接，每批只分配一次、
+    // 也不在锁内销毁上一批；flush 带出待结算的目标。两种后续动作都在锁外进行：
+    // flush 完成后由 note_flushed 回报，投递结果则由下一次 next_work 在入口处结算。
+    struct Work {
+        enum class Kind {
+            deliver,
+            flush,
+            finished,
+        };
+
+        Kind kind = Kind::finished;
+        std::size_t target = 0;  // flush：待结算的落盘目标
+        std::size_t count = 0;   // deliver：本批实际认领的条数
+    };
+
+    // flush() 的入口判定：目标之内已全部落盘、工作线程还在、或工作线程已退出。
+    struct BarrierRequest {
+        enum class Kind {
+            satisfied,
+            wait,
+            worker_gone,
+        };
+
+        Kind kind = Kind::satisfied;
+        std::size_t target = 0;
+    };
+
+    // 工作线程的唯一判定点。返回 flush 时 run() 落盘后调 note_flushed；
+    // 返回 deliver 时按 Work::count 投递 batch 的前 count 条，再调一次本函数
+    // （投递结果在入口结算）；返回 finished 时停止完成已记账并唤醒所有等待者。
+    // batch 一次分配、跨批保留：认领时与槽位互换缓冲，条目本身不销毁。
+    auto next_work(std::array<OwnedMessage, max_batch>& batch) -> Work;
+    auto note_flushed(std::size_t target) -> void;
+
+    // 屏障：arm 决定这次 flush 等什么，await 等它结清。
+    auto arm_barrier() -> BarrierRequest;
+    auto await_barrier(std::size_t target) -> void;
+
     // 无锁环的一个槽位。sequence 是「位置 + 状态」的打包戳：2p 表示可写（位置 p 空），
     // 2p+1 表示已发布可读。多出来的那一位让 capacity == 1 时「已发布」与「可写」
     // 仍然可区分——单用 p / p+1 在容量为 1 时会退化成同一个值。

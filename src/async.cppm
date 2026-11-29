@@ -145,19 +145,9 @@ public:
     // 好处是队列里只有消息，长度严格受 capacity 约束，不随 flush 调用次数增长；
     // 并发 flush 各自等自己的目标，互不提前结清。
     auto flush() -> void {
-        auto request = queue_.arm_barrier();
-        switch (request.kind) {
-            case detail::BarrierRequest::Kind::satisfied:
-                return;  // 目标之内没有新消息，sink 也已经是 flush 过的状态
-            case detail::BarrierRequest::Kind::worker_gone:
-                // 工作线程已退出，没人会把 sink flush 到目标：调用线程自己来。
-                // 同一 sink 的并发 flush 由 AnySink 的 output_mutex_ 串行化。
-                flush_sinks();
-                return;
-            case detail::BarrierRequest::Kind::wait:
-                queue_.await_barrier(request.target);
-                return;
-        }
+        // 屏障的登记、等待与「工作线程已退出」判定都在队列内部；调用方只提供
+        // 工作线程不在时的落盘动作。
+        queue_.flush([this] { flush_sinks(); });
     }
 
     // 核心日志入口。SourceLocation 默认参数在调用点捕获位置。
@@ -224,29 +214,10 @@ private:
             [this](std::string_view why) { report(std::format("sink flush 失败：{}", why)); });
     }
 
-    // 工作线程：整批认领、逐条投递，再由下一次 next_work 在锁内结算进度。
-    // 批次条目一次分配、跨批保留：认领时与槽位互换缓冲，投递后只按上限收缩，
-    // 不销毁条目；投递与落盘都在队列锁外。
+    // 工作线程：队列自己驱动取批、投递与结算，这里只提供两条动作。
     auto run() -> void {
-        auto batch = std::array<detail::OwnedMessage, detail::QueueBarrier::max_batch>{};
-        for (;;) {
-            auto step = queue_.next_work(batch);
-            switch (step.kind) {
-                case detail::Work::Kind::deliver:
-                    for (auto index = std::size_t{0}; index < step.count; ++index) {
-                        write_to_sinks(batch[index].view());
-                        // 长消息不保留容量，避免内存随最大消息放大。
-                        batch[index].shrink_if_large();
-                    }
-                    break;
-                case detail::Work::Kind::flush:
-                    flush_sinks();
-                    queue_.note_flushed(step.target);
-                    break;
-                case detail::Work::Kind::finished:
-                    return;
-            }
-        }
+        queue_.run([this](const Message& message) { write_to_sinks(message); },
+                   [this] { flush_sinks(); });
     }
 
     detail::QueueBarrier queue_;
