@@ -1,6 +1,6 @@
 // 时钟模块的聚合面：把三种时钟实现收在一个入口后面，并提供
 // 「Timestamp → 墙钟」的唯一换算点。它是实现分区，只服务模块内部的 Message /
-// LoggerBase / formatter / 按日 sink；公开面只有 `:clock.types` 的类型与配置枚举。
+// BasicLogger / formatter / 按日 sink；公开面只有 `:clock.types` 的类型与配置枚举。
 module ylog:clock;
 
 import std;

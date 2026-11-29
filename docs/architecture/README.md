@@ -37,7 +37,7 @@ flowchart TB
     end
 
     subgraph Core["共享核心"]
-        BASE["detail::LoggerBase 模板基类<br/>name / level / flush_level / sinks / clock"]
+        BASE["BasicLogger 模板基类（公开）<br/>name / level / flush_level / sinks / clock"]
         SINKSET["detail::SinkSet<br/>顺序扇出 + 失败锁存"]
         ANYSINK["AnySink<br/>类型擦除 + formatter + 颜色"]
         FMT["Formatter / PatternFormatter"]
@@ -112,8 +112,9 @@ flowchart TB
 
 要点：
 
-- `Logger` 与 `AsyncLogger` 共享 `detail::LoggerBase`，差异只在写入路径：同步直写，
-  异步入队。基类位于实现分区 `ylog:logger.base`，不向模块外导出。
+- `Logger` 与 `AsyncLogger` 共享公开基类 `BasicLogger`，差异只在写入路径：同步直写，
+  异步入队。基类位于导出分区 `ylog:logger.base`，`import ylog` 即可看到完整成员表；
+  实现仍只有一份。
 - 每个 `AnySink` 持有独立 `Formatter` 克隆，因此同一个 logger 的不同 sink 可以有不同
   pattern，互不影响。
 - 文件类 sink 共用 `ylog:sink.file.target`（流生命周期、轮转顺序、失败策略与重试）与
@@ -214,7 +215,7 @@ flowchart BT
 | `PatternFormatter` | [formatter.cppm](../../src/formatter.cppm) | pattern 编译、时间缓存、颜色区间 | 写输出设备 |
 | `AnySink` | [sink.cppm](../../src/sinks/sink.cppm) | 类型擦除、格式化、上色、两级锁 | 选择目的地 |
 | `SinkSet` | [sink.cppm](../../src/sinks/sink.cppm) | 顺序扇出、逐 sink 失败锁存 | 具体 I/O |
-| `LoggerBase` | [logger_base.cppm](../../src/logger_base.cppm) | 名称/级别/flush 阈值/sink 集合/级别便捷方法 | 写入策略 |
+| `BasicLogger` | [logger_base.cppm](../../src/logger_base.cppm) | 名称/级别/flush 阈值/sink 集合/级别便捷方法 | 写入策略 |
 | `Logger` | [logger.cppm](../../src/logger.cppm) | 调用线程格式化并同步扇出 | 队列、线程 |
 | `AsyncLogger` | [async.cppm](../../src/async.cppm) | 入队、工作线程、丢弃上报、flush 屏障 | Sink 协议实现 |
 | `QueueBarrier` | [async_queue.cppm](../../src/async_queue.cppm) | 有界队列、序号、溢出策略、停止排空 | 格式化与 I/O |
@@ -267,7 +268,7 @@ flowchart LR
 
 | 位置 | 保护对象 | 规则 |
 | --- | --- | --- |
-| `LoggerBase::level_` / `flush_level_` | 运行期可改配置 | `std::atomic` + relaxed 读写，热路径只读一次 |
+| `BasicLogger::level_` / `flush_level_` | 运行期可改配置 | `std::atomic` + relaxed 读写，热路径只读一次 |
 | `AnySink::formatter_mutex_` | formatter 实例、pattern 变更 | 格式化与上色区间在同一次调用内交出 |
 | `AnySink::output_mutex_` | 底层输出设备 | 只包住 `write` / `flush`，不嵌套 formatter 锁 |
 | `QueueBarrier::mutex_` | 队列、序号、屏障状态 | 锁内不做 sink I/O，不调 `ErrorHandler` |

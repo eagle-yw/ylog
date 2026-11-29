@@ -1,4 +1,4 @@
-module ylog:logger.base;
+export module ylog:logger.base;
 
 import std;
 import :level;
@@ -11,15 +11,14 @@ import :detail.errors;
 
 namespace ylog {
 
-namespace detail {
-
 // Logger 与 AsyncLogger 的公共面：名称、级别、创建期定型的 sink 集合、时钟与六个级别便捷方法。
 // 派生类只保留差异部分（同步直写 / 异步入队），公开继承让这些成员直接长在派生类上。
 //
-// 单独占一个分区，:async 因此不必为拿它而 import :logger；ylog 模块的公开面不
-// export 本分区，调用方看得见这些成员却无法命名基类。
-template <typename Derived>
-class LoggerBase {
+// 它属于公开面（不是 detail）：接口的唯一声明点就在这里，调用方只 import ylog 即可看到
+// 两个组件的完整成员表。实现仍然只有这一份；detail 命名空间不承载 Logger 基类。
+// 公开成员不暴露实现类型（detail::SinkSet / detail::make_clock 仍不可命名）。
+export template <typename Derived>
+class BasicLogger {
 public:
     auto name() const -> std::string_view { return name_; }
     auto level() const -> Level { return level_.load(std::memory_order_relaxed); }
@@ -97,14 +96,14 @@ public:
 protected:
     // sink 集合在创建期定型：构造器之后再无增删接口，工作线程与配置期因此不必互斥。
     // 时钟同样是创建期定型：配置期校验 + 工厂创建都在这里完成，两条派生路径共用。
-    LoggerBase(std::string name, Level level, std::vector<AnySink> sinks, ClockSpec clock)
+    BasicLogger(std::string name, Level level, std::vector<AnySink> sinks, ClockSpec clock)
         : name_(std::move(name)),
           level_(level),
           sinks_(std::move(sinks)),
           clock_(ylog::detail::make_clock(clock)) {}
 
     // 写入路径的入口：同步直写，或异步带失败回调。
-    auto sink_set() -> SinkSet& { return sinks_; }
+    auto sink_set() -> detail::SinkSet& { return sinks_; }
 
     // 消息构造点的取时：由创建期选定的时钟给出一份 Timestamp。
     // 同步路径在调用线程、异步路径在生产者线程调用，时钟实现必须线程安全。
@@ -116,10 +115,8 @@ private:
     std::string name_;
     std::atomic<Level> level_;
     std::atomic<Level> flush_level_{Level::Off};
-    SinkSet sinks_;
+    detail::SinkSet sinks_;
     std::unique_ptr<TimestampClock> clock_;
 };
-
-}  // namespace detail
 
 }  // namespace ylog

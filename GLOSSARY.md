@@ -49,6 +49,9 @@ _Avoid_: 字段模板、format_info
 **PatternFlag**：调用方注册的单个 pattern flag 处理器，实现 `PatternFlag` concept，把 Message 与共享的 `std::tm` 写入输出文本。
 _Avoid_: 自定义 flag、flag handler、add_flag
 
+**BasicLogger**：`Logger` 与 `AsyncLogger` 的公开共享基类（模板，CRTP），承载名称、级别、Sink Set、时钟与六个级别便捷方法。它在导出分区 `ylog:logger.base` 中，`import ylog` 即可看到两个组件的完整成员表；实现只有一份，派生类只保留写入路径的差异。
+_Avoid_: LoggerBase、日志基类
+
 **Logger**：调用方记录日志时面对的模块；它持有级别、模式与创建期定型的 Sink Set，并把记录交给 sink。
 _Avoid_: 记录器实例、log object
 

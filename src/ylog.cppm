@@ -12,6 +12,7 @@ export import :sink.file.rotating;
 export import :sink.file.daily;
 export import :sink.callback;
 export import :sink.ringbuffer;
+export import :logger.base;
 export import :logger;
 export import :async;
 export import :registry;

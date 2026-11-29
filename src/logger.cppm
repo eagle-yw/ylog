@@ -42,11 +42,11 @@ export struct LoggerConfig {
 };
 
 // 同步日志组件：log() 在调用线程直接格式化并扇出到 sink。
-// 名称、级别、sink 集合与级别便捷方法都在 detail::LoggerBase 里，这里只留差异。
-export class Logger : public detail::LoggerBase<Logger> {
+// 名称、级别、sink 集合与级别便捷方法都在公开基类 BasicLogger 里，这里只留差异。
+export class Logger : public BasicLogger<Logger> {
 public:
     explicit Logger(LoggerConfig config)
-        : LoggerBase(std::move(config.name), config.level, std::move(config.sinks), config.clock) {}
+        : BasicLogger(std::move(config.name), config.level, std::move(config.sinks), config.clock) {}
 
     auto flush() -> void { sink_set().flush(); }
 

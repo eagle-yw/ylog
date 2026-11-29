@@ -4,7 +4,7 @@ module;
 #include <cassert>
 
 // 队列与 Flush 屏障的内部 owner。实现分区、且不导出任何名字：同一模块的 :async
-// 能用它，模块外既看不见也命名不了（同 :logger.base）。公开面因此只有 AsyncLogger。
+// 能用它，模块外既看不见也命名不了（同 :sink.file.lifecycle）。公开面因此只有 AsyncLogger。
 module ylog:async.queue;
 
 import std;

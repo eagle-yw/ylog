@@ -83,7 +83,7 @@ export struct AsyncLoggerConfig {
 // 异步日志组件：调用线程只做级别检查、Message 构造与入队，
 // 由独占的工作线程把消息投递给自己的 sink。
 // 契约：不实现 Sink concept，也不修改 Logger；名称/级别/sink 集合与级别便捷方法
-// 来自 detail::LoggerBase，这里只追加队列、工作线程与上报口径。
+// 来自公开基类 BasicLogger，这里只追加队列、工作线程与上报口径。
 //
 // 队列与 Flush 屏障的转换规则归 detail::QueueBarrier：本组件只负责「把消息交给队列」
 // 与「把队列交出来的东西送到 sink」。锁内不做 sink I/O，也不调 err_handler。
@@ -93,10 +93,10 @@ export struct AsyncLoggerConfig {
 // err_handler 在 worker 线程（sink 失败）与调用线程（丢弃/停止）上同步调用，多个生产者
 // 也可能同时触发同一 handler，因此实现必须自身线程安全。worker 上的 handler 不得重入
 // 本组件的 log()/flush()/stop()，否则等的是自己。
-export class AsyncLogger : public detail::LoggerBase<AsyncLogger> {
+export class AsyncLogger : public BasicLogger<AsyncLogger> {
 public:
     explicit AsyncLogger(AsyncLoggerConfig config)
-        : LoggerBase(std::move(config.name), config.level, std::move(config.sinks), config.clock),
+        : BasicLogger(std::move(config.name), config.level, std::move(config.sinks), config.clock),
           queue_(make_queue(config.queue_capacity, config.overflow_policy)),
           err_handler_(std::move(config.err_handler)) {
         worker_ = std::jthread([this] { run(); });

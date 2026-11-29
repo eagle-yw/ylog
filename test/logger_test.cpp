@@ -9,6 +9,28 @@ import std;
 import ylog;
 import test_support;
 
+TEST(LoggerTest, SharedBaseIsNameableThroughPublicImport) {
+    // 接口的唯一声明点在公开基类上：只 import ylog 就能命名它。
+    static_assert(std::is_base_of_v<ylog::BasicLogger<ylog::Logger>, ylog::Logger>);
+    static_assert(std::is_base_of_v<ylog::BasicLogger<ylog::AsyncLogger>, ylog::AsyncLogger>);
+
+    // 18 个共享成员经公开继承可见，调用方不必打开实现分区。
+    static_assert(requires(ylog::Logger& logger) {
+        logger.name();
+        logger.level();
+        logger.set_level(ylog::Level::Info);
+        logger.should_log(ylog::Level::Info);
+        logger.sink_count();
+        logger.sink_pattern(0);
+        logger.set_sink_pattern(0, "%v");
+        logger.set_sink_formatter(0, std::unique_ptr<ylog::Formatter>{});
+        logger.flush_on(ylog::Level::Error);
+        logger.flush_level();
+        logger.set_pattern("%v");
+        logger.set_formatter(std::unique_ptr<ylog::Formatter>{});
+    });
+}
+
 TEST(LoggerTest, LevelNamesFromTable) {
     static_assert(ylog::level_name(ylog::Level::Trace) == "Trace");
     static_assert(ylog::level_name(ylog::Level::Debug) == "Debug");

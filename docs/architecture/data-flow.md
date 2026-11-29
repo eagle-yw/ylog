@@ -13,7 +13,7 @@ sequenceDiagram
     autonumber
     participant C as 调用方
     participant L as Logger
-    participant B as LoggerBase
+    participant B as BasicLogger
     participant P as payload_buffer
     participant S as SinkSet
     participant A as AnySink
@@ -70,7 +70,7 @@ sequenceDiagram
     autonumber
     participant C as 调用方
     participant A as AsyncLogger
-    participant B as LoggerBase
+    participant B as BasicLogger
     participant Q as QueueBarrier
 
     C->>A: log(loc, level, fmt, args...)
@@ -455,7 +455,7 @@ stateDiagram-v2
 | 字段 | 同步路径来源 | 异步路径来源 |
 | --- | --- | --- |
 | `formatted` | thread_local `payload_buffer()` | `OwnedMessage::text_` |
-| `logger_name` | `LoggerBase::name_`（常驻） | 同一份常驻名字 |
+| `logger_name` | `BasicLogger::name_`（常驻） | 同一份常驻名字 |
 | `timestamp` | `Message` 构造点 | 生产者构造 header 时 |
 | `thread_id` | `Message` 构造点 | 生产者构造 header 时（`with_text()` 不重新捕获） |
 | `location` | 调用点 `SourceLocation` | 同左 |

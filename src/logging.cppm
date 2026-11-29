@@ -29,32 +29,33 @@ auto log(SourceLocation loc, Level level, std::format_string<Args...> fmt, Args&
 
 export template <typename... Args>
 auto trace(SourceLocation loc, std::format_string<Args...> fmt, Args&&... args) -> void {
-    default_logger().log(loc, Level::Trace, fmt, std::forward<Args>(args)...);
+    // 六个自由函数只做名字转发：级别映射唯一一份在 BasicLogger 的成员里。
+    default_logger().trace(loc, fmt, std::forward<Args>(args)...);
 }
 
 export template <typename... Args>
 auto debug(SourceLocation loc, std::format_string<Args...> fmt, Args&&... args) -> void {
-    default_logger().log(loc, Level::Debug, fmt, std::forward<Args>(args)...);
+    default_logger().debug(loc, fmt, std::forward<Args>(args)...);
 }
 
 export template <typename... Args>
 auto info(SourceLocation loc, std::format_string<Args...> fmt, Args&&... args) -> void {
-    default_logger().log(loc, Level::Info, fmt, std::forward<Args>(args)...);
+    default_logger().info(loc, fmt, std::forward<Args>(args)...);
 }
 
 export template <typename... Args>
 auto warning(SourceLocation loc, std::format_string<Args...> fmt, Args&&... args) -> void {
-    default_logger().log(loc, Level::Warning, fmt, std::forward<Args>(args)...);
+    default_logger().warning(loc, fmt, std::forward<Args>(args)...);
 }
 
 export template <typename... Args>
 auto error(SourceLocation loc, std::format_string<Args...> fmt, Args&&... args) -> void {
-    default_logger().log(loc, Level::Error, fmt, std::forward<Args>(args)...);
+    default_logger().error(loc, fmt, std::forward<Args>(args)...);
 }
 
 export template <typename... Args>
 auto critical(SourceLocation loc, std::format_string<Args...> fmt, Args&&... args) -> void {
-    default_logger().log(loc, Level::Critical, fmt, std::forward<Args>(args)...);
+    default_logger().critical(loc, fmt, std::forward<Args>(args)...);
 }
 
 }  // namespace ylog
