@@ -1156,6 +1156,43 @@ TEST(AsyncLoggerSyncPumpTest, DiscardNewReportsRejectedText) {
     EXPECT_EQ(out, "a\nb\n");
 }
 
+// 重入边界：丢弃上报的 err_handler 在同一调用线程再次 log()。内层与被丢弃的消息
+// 共用线程局部 staging，但已入队的文本早已 swap 进槽位，因此队列中消息的内容不受
+// 影响；递归只允许一层，由测试里的原子守卫截断。
+TEST(AsyncLoggerSyncPumpTest, ReentrantLogFromLossHandlerLeavesQueuedTextIntact) {
+    auto reports = ErrorReports{std::make_shared<ErrorReports::State>()};
+    auto out = std::string{};
+    auto reentered = std::make_shared<std::atomic<bool>>(false);
+    auto* logger_ptr = static_cast<ylog::AsyncLogger*>(nullptr);
+    auto record = reports.handler();
+
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "sync-pump-reentrant",
+        .queue_capacity = 1,
+        .overflow_policy = ylog::OverflowPolicy::DiscardNew,
+        .err_handler =
+            [&logger_ptr, record, reentered](std::string_view text) {
+                record(text);
+                if (!reentered->exchange(true)) {
+                    logger_ptr->info({}, "inner");
+                }
+            },
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, "%v"}),
+        .start_worker = false,
+    });
+    logger_ptr = &logger;
+
+    logger.info({}, "outer-1");  // 入队
+    logger.info({}, "outer-2");  // 队列满：丢弃并向 err_handler 上报
+    logger.pump();
+
+    EXPECT_EQ(out, "outer-1\n") << "重入写 staging 不得污染已入队消息的文本";
+    auto lost = reports.snapshot();
+    ASSERT_EQ(lost.size(), 2u) << "outer-2 与 handler 里重入的 inner 都应各自上报";
+    EXPECT_NE(lost[0].find("outer-2"), std::string::npos);
+    EXPECT_NE(lost[1].find("inner"), std::string::npos);
+}
+
 TEST(AsyncLoggerSyncPumpTest, FlushOnTargetIsFrozenWithoutWorker) {
     auto state = std::make_shared<OrderedGatedSink::State>();
     auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
