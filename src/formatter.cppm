@@ -16,6 +16,14 @@ namespace ylog {
 
 export inline constexpr std::string_view default_pattern = "%Y-%m-%d %H:%M:%S.%e [%l] [%@] %v";
 
+// 一次 format 调用标出的上色区间，左闭右开。[start, end) 为空时表示没有可上色的区间。
+// 它随 format() 的返回值交出，颜色与文本因此由同一次调用同时给出，不再需要
+// 「先 format、再取上一次的区间」这条调用顺序约束。
+export struct ColorRange {
+    std::size_t start{0};
+    std::size_t end{0};
+};
+
 // 自定义 pattern flag 的公开契约：可复制、非常量 format、固定三参数。
 export template <typename T>
 concept PatternFlag =
@@ -148,12 +156,6 @@ struct padding_info {
     bool enabled{false};
 };
 
-// 最近一次格式化中 `%^`/`%$` 标出的区间（[start, end)）。
-struct color_range {
-    std::size_t start{0};
-    std::size_t end{0};
-};
-
 // 一次 format 调用期间的可变状态：本次的本地时间与被标出的颜色区间。
 // 它随调用产生，不属于编译结果——编译只产出操作列表与时间依赖。
 //
@@ -164,7 +166,7 @@ struct render_context {
     std::tm time{};
     // 消息时间戳的整秒数。时间字段格式化器据此缓存「同一秒内不变」的渲染结果。
     std::int64_t second{0};
-    color_range color{};
+    ColorRange color{};
 };
 
 // RAII：析构时补齐空格或截断，规则与 spdlog 的 scoped_padder 一致。
@@ -1008,7 +1010,9 @@ inline auto compile_pattern(
 export class Formatter {
 public:
     virtual ~Formatter() = default;
-    virtual auto format(const Message& message, std::string& dest) -> void = 0;
+    // 把 message 渲染进 dest，并返回本次标出的上色区间（`%^`/`%$`，或 `%+` 的级别名）。
+    // 文本与区间是同一次调用的产物，调用方不必再取一次「上一次 format 的状态」。
+    virtual auto format(const Message& message, std::string& dest) -> ColorRange = 0;
     virtual auto set_pattern(std::string_view) -> void {
         ylog::detail::errors::fail_config(
             "this Formatter does not support set_pattern; use PatternFormatter or inject a "
@@ -1016,10 +1020,6 @@ public:
     }
     virtual auto clone() const -> std::unique_ptr<Formatter> = 0;
     virtual auto pattern() const -> std::string_view = 0;
-
-    // 最近一次 format 中 `%^`/`%$`（或 `%+` 的级别名）标出的区间，左闭右开。
-    // 默认 {0, 0} 表示没有可上色的区间：颜色由 AnySink 按这个区间拼接。
-    virtual auto color_range() const -> std::pair<std::size_t, std::size_t> { return {0, 0}; }
 };
 
 // 可编译的 pattern formatter。
@@ -1038,12 +1038,6 @@ public:
     }
 
     auto pattern() const -> std::string_view override { return pattern_; }
-
-    // 最近一次 format 中 `%^`/`%$` 标出的区间；未出现时为 {0, 0}。
-    // 换 pattern 或注册 flag 不会清空它：它描述的是最近一次 format，不是编译结果。
-    auto color_range() const -> std::pair<std::size_t, std::size_t> override {
-        return {color_range_.start, color_range_.end};
-    }
 
     template <PatternFlag T>
     auto add_flag(char flag, T handler) -> void {
@@ -1073,7 +1067,7 @@ public:
         compiled_ = std::move(next);
     }
 
-    auto format(const Message& message, std::string& dest) -> void override {
+    auto format(const Message& message, std::string& dest) -> ColorRange override {
         auto ctx = detail::render_context{};
         // 时间戳只在 pattern 真的需要时才换算：TSC 时钟的首次换算会触发一次 2ms
         // 校准，纯文本 pattern（如 "%v"）不该为它付钱。需要秒以下精度的字段自己
@@ -1094,8 +1088,8 @@ public:
         for (const auto& formatter : compiled_.formatters) {
             formatter->format(message, ctx, dest);
         }
-        color_range_ = ctx.color;
         dest.append(eol_);
+        return ctx.color;
     }
 
 private:
@@ -1117,8 +1111,6 @@ private:
     // 调用期状态：按秒缓存的 localtime 结果，避免每条日志都调用 localtime。
     std::optional<std::chrono::seconds> last_log_secs_;  // 空表示尚未计算
     std::tm cached_tm_{};
-    // 最近一次 format 的 `%^`/`%$` 区间，来自该次调用的渲染上下文。
-    detail::color_range color_range_{};
 };
 
 }  // namespace ylog

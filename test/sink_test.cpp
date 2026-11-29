@@ -161,11 +161,12 @@ TEST(SinkConcurrencyTest, FormattingDoesNotHoldTheOutputLock) {
         Gate* gate;
         explicit ProbeFormatter(Gate* target)
             : gate(target) {}
-        auto format(const ylog::Message&, std::string& dest) -> void override {
+        auto format(const ylog::Message&, std::string& dest) -> ylog::ColorRange override {
             if (gate->in_write.load()) {
                 gate->formatted_while_writing = true;
             }
             dest.append("probe\n");
+            return {};
         }
         auto clone() const -> std::unique_ptr<ylog::Formatter> override {
             return std::make_unique<ProbeFormatter>(*this);

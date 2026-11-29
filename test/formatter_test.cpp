@@ -38,24 +38,24 @@ TEST(FormatterTest, PatternFlagConcept) {
     static_assert(!ylog::PatternFlag<NonCopyableFlag>);
 }
 
-TEST(FormatterTest, ColorRangeIsReadableThroughTheBaseClass) {
+TEST(FormatterTest, ColorRangeComesBackFromFormatThroughTheBaseClass) {
     auto formatter = ylog::PatternFormatter("%^%l%$ %v");
     auto message =
         ylog::Message(ylog::Level::Info, "n", {}, "msg", std::chrono::system_clock::now());
     auto out = std::string{};
-    formatter.format(message, out);
 
-    // 只有基类有虚函数时，类型擦除层才拿得到区间。
-    const ylog::Formatter& base = formatter;
-    auto [start, end] = base.color_range();
-    EXPECT_EQ(out.substr(start, end - start), "Info");
+    // 只有基类有虚函数时，类型擦除层才拿得到区间；区间随同一次调用返回。
+    ylog::Formatter& base = formatter;
+    auto range = base.format(message, out);
+    EXPECT_EQ(out.substr(range.start, range.end - range.start), "Info");
     EXPECT_EQ(out, "Info msg\n");
 }
 
-TEST(FormatterTest, DefaultColorRangeIsEmpty) {
+TEST(FormatterTest, PlainFormatterReturnsEmptyColorRange) {
     struct PlainFormatter final : ylog::Formatter {
-        auto format(const ylog::Message&, std::string& dest) -> void override {
+        auto format(const ylog::Message&, std::string& dest) -> ylog::ColorRange override {
             dest.append("plain\n");
+            return {};
         }
         auto clone() const -> std::unique_ptr<ylog::Formatter> override {
             return std::make_unique<PlainFormatter>(*this);
@@ -63,8 +63,13 @@ TEST(FormatterTest, DefaultColorRangeIsEmpty) {
         auto pattern() const -> std::string_view override { return ""; }
     };
 
-    auto formatter = PlainFormatter{};
-    EXPECT_EQ(formatter.color_range(), (std::pair<std::size_t, std::size_t>{0, 0}));
+    auto message =
+        ylog::Message(ylog::Level::Info, "n", {}, "msg", std::chrono::system_clock::now());
+    auto out = std::string{};
+    auto range = PlainFormatter{}.format(message, out);
+    EXPECT_EQ(range.start, 0u);
+    EXPECT_EQ(range.end, 0u);
+    EXPECT_EQ(out, "plain\n");
 }
 
 TEST(FormatterTest, FullPatternMarksTheLevelNameForColor) {
@@ -72,11 +77,10 @@ TEST(FormatterTest, FullPatternMarksTheLevelNameForColor) {
     auto message =
         ylog::Message(ylog::Level::Warning, "n", {}, "msg", std::chrono::system_clock::now());
     auto out = std::string{};
-    formatter.format(message, out);
+    auto range = formatter.format(message, out);
 
-    auto [start, end] = formatter.color_range();
-    ASSERT_LT(start, end);
-    EXPECT_EQ(out.substr(start, end - start), "Warning");
+    ASSERT_LT(range.start, range.end);
+    EXPECT_EQ(out.substr(range.start, range.end - range.start), "Warning");
 }
 
 TEST(FormatterTest, CustomFlagRegistration) {

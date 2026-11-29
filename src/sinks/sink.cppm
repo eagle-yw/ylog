@@ -70,8 +70,7 @@ inline constexpr std::string_view ansi_reset{"\x1b[0m"};
 
 // 在 [start, end) 两端插入转义序列。区间倒置或越界时宁可不写字节，也不产出半截转义。
 // 就地插入：整行已经在 scratch 里，不需要为它再复制一份。
-inline auto apply_color(std::string& line, Level level, std::pair<std::size_t, std::size_t> range)
-    -> void {
+inline auto apply_color(std::string& line, Level level, ColorRange range) -> void {
     auto [start, end] = range;
     auto prefix = ansi_prefix(level);
     if (prefix.empty() || start >= end || end > line.size()) {
@@ -129,13 +128,12 @@ public:
     // 格式化在输出临界区之外：先写线程局部缓冲，再短暂持锁交给底层 sink。
     auto write(const Message& message) -> void {
         auto& scratch = detail::scratch_buffer();
-        auto range = std::pair<std::size_t, std::size_t>{};
+        auto range = ColorRange{};
         scratch.clear();
         {
             std::lock_guard lock(formatter_mutex_);
-            formatter_->format(message, scratch);
-            // 区间是 formatter 的每次格式化状态，必须在同一把锁下取走。
-            range = formatter_->color_range();
+            // 文本与颜色区间由同一次 format 交出，不需要第二次调用。
+            range = formatter_->format(message, scratch);
         }
         {
             std::lock_guard lock(output_mutex_);

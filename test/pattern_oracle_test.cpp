@@ -199,9 +199,10 @@ TEST(PatternOracleTest, ColorRange) {
     auto formatter = ylog::PatternFormatter("a%^bc%$d");
     auto message = ylog_message(fixed_time(), true);
     std::string dest;
-    formatter.format(message, dest);
+    auto range = formatter.format(message, dest);
     EXPECT_EQ(dest, "abcd\n");
-    EXPECT_EQ(formatter.color_range(), (std::pair<std::size_t, std::size_t>{1, 3}));
+    EXPECT_EQ(range.start, 1u);
+    EXPECT_EQ(range.end, 3u);
 
     auto oracle_formatter = spdlog::pattern_formatter("a%^bc%$d");
     auto oracle_msg = oracle_message(fixed_time(), true);

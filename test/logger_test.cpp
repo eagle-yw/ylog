@@ -205,8 +205,9 @@ TEST(LoggerTest, FlushOnTriggersOnlyForConfiguredLevels) {
 
 TEST(LoggerTest, SetPatternRejectsNonPatternFormatter) {
     struct PlainFormatter final : ylog::Formatter {
-        auto format(const ylog::Message&, std::string& dest) -> void override {
+        auto format(const ylog::Message&, std::string& dest) -> ylog::ColorRange override {
             dest.append("plain\n");
+            return {};
         }
         auto clone() const -> std::unique_ptr<ylog::Formatter> override {
             return std::make_unique<PlainFormatter>();

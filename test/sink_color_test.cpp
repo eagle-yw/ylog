@@ -65,23 +65,22 @@ TEST(AnySinkColorTest, AutomaticIsTreatedAsAcceptingColor) {
 
 TEST(AnySinkColorTest, MalformedRangeIsIgnored) {
     struct RangeFormatter final : ylog::Formatter {
-        std::pair<std::size_t, std::size_t> range;
+        ylog::ColorRange range;
 
-        explicit RangeFormatter(std::pair<std::size_t, std::size_t> marked)
+        explicit RangeFormatter(ylog::ColorRange marked)
             : range(marked) {}
 
-        auto format(const ylog::Message&, std::string& dest) -> void override {
+        auto format(const ylog::Message&, std::string& dest) -> ylog::ColorRange override {
             dest.append("abcdef\n");
+            return range;
         }
         auto clone() const -> std::unique_ptr<ylog::Formatter> override {
             return std::make_unique<RangeFormatter>(*this);
         }
         auto pattern() const -> std::string_view override { return ""; }
-        auto color_range() const -> std::pair<std::size_t, std::size_t> override { return range; }
     };
 
-    for (auto range :
-         {std::pair<std::size_t, std::size_t>{4, 1}, std::pair<std::size_t, std::size_t>{0, 99}}) {
+    for (auto range : {ylog::ColorRange{.start = 4, .end = 1}, ylog::ColorRange{.start = 0, .end = 99}}) {
         auto out = std::string{};
         auto any = ylog::AnySink(ColoringCaptureSink{&out, ylog::ColorMode::Always},
                                  std::make_unique<RangeFormatter>(range));
