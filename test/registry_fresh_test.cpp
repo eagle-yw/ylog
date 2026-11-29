@@ -20,9 +20,14 @@ TEST(RegistryFreshTest, ReservedNameHoldsBeforeLazyCreation) {
     EXPECT_FALSE(registry.contains("default"));
     EXPECT_EQ(registry.get_async("default"), nullptr);
 
-    // 随后懒创建定型：恰好一个 StdoutSink，且与 default_logger() 同一实例。
-    EXPECT_EQ(&registry.create("default"), &ylog::default_logger());
+    // 随后懒创建定型：恰好一个 StdoutSink，且 get 拿到的是同一实例。
+    // 保留名不能经 create 获得，创建入口只有 default_logger()。
+    EXPECT_THROW(
+        registry.create(ylog::LoggerConfig{.name = std::string(ylog::default_logger_name)}),
+        std::invalid_argument);
+    auto& logger = ylog::default_logger();
     EXPECT_EQ(ylog::default_logger().sink_count(), 1u);
+    EXPECT_EQ(registry.get("default").get(), &logger);
 
     // 常驻：不可摘除。
     EXPECT_FALSE(registry.drop("default"));

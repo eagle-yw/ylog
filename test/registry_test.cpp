@@ -11,15 +11,16 @@ import test_support;
 
 TEST(RegistryTest, CreateAndGet) {
     auto& registry = ylog::Registry::instance();
-    auto& logger = registry.create("test-app");
-    logger.set_level(ylog::Level::Debug);
+    auto logger = registry.create(ylog::LoggerConfig{.name = "test-app"});
+    logger->set_level(ylog::Level::Debug);
 
     EXPECT_EQ(registry.get("test-app")->name(), "test-app");
     EXPECT_EQ(registry.get("missing"), nullptr);
     EXPECT_TRUE(registry.contains("test-app"));
 
-    auto& same = registry.create("test-app");
-    EXPECT_EQ(&same, &logger);
+    // 一条后置条件：名字已占用就抛，不再静默忽略新配置。
+    EXPECT_THROW(registry.create(ylog::LoggerConfig{.name = "test-app"}), std::invalid_argument);
+    EXPECT_EQ(registry.get("test-app"), logger);
 
     EXPECT_TRUE(registry.drop("test-app"));
     EXPECT_FALSE(registry.contains("test-app"));
@@ -29,9 +30,11 @@ TEST(RegistryTest, DefaultLoggerIsRegistrySlot) {
     auto& registry = ylog::Registry::instance();
     auto& logger = ylog::default_logger();
 
-    // 默认 logger 与 create("default") 是同一个实例，没有第二份同名实现。
-    EXPECT_EQ(&logger, &registry.create("default"));
-    EXPECT_EQ(&logger, registry.get("default"));
+    // 保留名只能经 default_logger() 获得，create 一律拒绝。
+    EXPECT_THROW(
+        registry.create(ylog::LoggerConfig{.name = std::string(ylog::default_logger_name)}),
+        std::invalid_argument);
+    EXPECT_EQ(registry.get("default").get(), &logger);
     EXPECT_EQ(logger.name(), ylog::default_logger_name);
 }
 
@@ -62,7 +65,7 @@ TEST(RegistryTest, DefaultLoggerIsPermanent) {
     EXPECT_TRUE(registry.contains("default"));
     EXPECT_EQ(&ylog::default_logger(), logger);
 
-    registry.create("doomed");
+    registry.create(ylog::LoggerConfig{.name = "doomed"});
     registry.drop_all();
     EXPECT_FALSE(registry.contains("doomed"));
     EXPECT_TRUE(registry.contains("default"));
@@ -82,10 +85,10 @@ TEST(RegistryTest, FreeFunctionsTargetDefaultSlot) {
 
 TEST(RegistryAsyncTest, CreatesAndFindsAsyncLogger) {
     auto& registry = ylog::Registry::instance();
-    auto& logger = registry.create_async("async-registry", ylog::AsyncLoggerConfig{});
+    auto logger = registry.create_async("async-registry", ylog::AsyncLoggerConfig{});
 
-    EXPECT_EQ(logger.name(), "async-registry");
-    EXPECT_EQ(registry.get_async("async-registry"), &logger);
+    EXPECT_EQ(logger->name(), "async-registry");
+    EXPECT_EQ(registry.get_async("async-registry"), logger);
     EXPECT_EQ(registry.get("async-registry"), nullptr);
     EXPECT_EQ(registry.get_async("missing"), nullptr);
     EXPECT_TRUE(registry.contains("async-registry"));
@@ -96,13 +99,14 @@ TEST(RegistryAsyncTest, CreatesAndFindsAsyncLogger) {
 
 TEST(RegistryAsyncTest, RejectsNameCollisionAcrossTypes) {
     auto& registry = ylog::Registry::instance();
-    registry.create("collision-sync");
+    registry.create(ylog::LoggerConfig{.name = "collision-sync"});
 
     EXPECT_THROW(registry.create_async("collision-sync", ylog::AsyncLoggerConfig{}),
                  std::invalid_argument);
 
     registry.create_async("collision-async", ylog::AsyncLoggerConfig{});
-    EXPECT_THROW(registry.create("collision-async"), std::invalid_argument);
+    EXPECT_THROW(registry.create(ylog::LoggerConfig{.name = "collision-async"}),
+                 std::invalid_argument);
 
     registry.drop_all();
 }
@@ -116,8 +120,12 @@ TEST(RegistryAsyncTest, RejectsReservedDefaultName) {
         std::invalid_argument);
     EXPECT_EQ(registry.get_async("default"), nullptr);
 
-    // 这次拒绝没有把 default 变成异步组件，同步侧的语义照旧。
-    EXPECT_EQ(&registry.create("default"), &ylog::default_logger());
+    // 这次拒绝没有把 default 变成异步组件；同步侧也只能经 default_logger() 获得。
+    EXPECT_THROW(
+        registry.create(ylog::LoggerConfig{.name = std::string(ylog::default_logger_name)}),
+        std::invalid_argument);
+    auto& default_ref = ylog::default_logger();
+    EXPECT_EQ(registry.get("default").get(), &default_ref);
 }
 
 TEST(RegistryAsyncTest, SetLevelByNameFiltersAsyncMessages) {
@@ -125,16 +133,16 @@ TEST(RegistryAsyncTest, SetLevelByNameFiltersAsyncMessages) {
     auto view = AsyncRecordingSink{state};
 
     auto& registry = ylog::Registry::instance();
-    auto& logger = registry.create_async(
+    auto logger = registry.create_async(
         "async-level",
         ylog::AsyncLoggerConfig{.sinks = ylog::make_sinks(ylog::AnySink{view, "%v"})});
 
     EXPECT_TRUE(registry.set_level("async-level", ylog::Level::Warning));
     EXPECT_FALSE(registry.set_level("missing", ylog::Level::Warning));
-    EXPECT_EQ(logger.level(), ylog::Level::Warning);
+    EXPECT_EQ(logger->level(), ylog::Level::Warning);
 
-    logger.info({}, "dropped");
-    logger.warning({}, "kept");
+    logger->info({}, "dropped");
+    logger->warning({}, "kept");
 
     ASSERT_TRUE(view.wait_for(1, std::chrono::milliseconds(1000)));
 
@@ -151,10 +159,10 @@ TEST(RegistryAsyncTest, FlushAllIsBarrierForAsyncLoggers) {
     auto path = directory / "flush.log";
 
     auto& registry = ylog::Registry::instance();
-    auto& logger = registry.create_async(
+    auto logger = registry.create_async(
         "async-flush-all", ylog::AsyncLoggerConfig{.sinks = ylog::make_sinks(ylog::AnySink{
-                                                       ylog::FileSink(path.string()), "%v"})});
-    logger.info({}, "persisted");
+                                                      ylog::FileSink(path.string()), "%v"})});
+    logger->info({}, "persisted");
 
     registry.flush_all();
     EXPECT_EQ(read_all(path), "persisted\n");
@@ -168,15 +176,37 @@ TEST(RegistryAsyncTest, DropDrainsWithoutExplicitStop) {
     auto view = AsyncRecordingSink{state};
 
     auto& registry = ylog::Registry::instance();
-    auto& logger = registry.create_async(
-        "async-drop",
-        ylog::AsyncLoggerConfig{.sinks = ylog::make_sinks(ylog::AnySink{view, "%v"})});
+    registry.create_async("async-drop",
+                          ylog::AsyncLoggerConfig{.sinks = ylog::make_sinks(
+                                                      ylog::AnySink{view, "%v"})});
+    // 不持有句柄：drop 后表项是最后一个持有者，排空必须在 drop 返回前完成。
     for (int i = 0; i < 100; ++i) {
-        logger.info({}, "line-{}", i);
+        registry.get_async("async-drop")->info({}, "line-{}", i);
     }
 
     EXPECT_TRUE(registry.drop("async-drop"));
     EXPECT_FALSE(registry.contains("async-drop"));
 
     EXPECT_EQ(view.snapshot().size(), 100u) << "drop() 时没有排空已入队的消息";
+}
+
+TEST(RegistryAsyncTest, HandlesOutliveDropUntilLastRelease) {
+    auto state = std::make_shared<AsyncRecordingSink::State>();
+    auto view = AsyncRecordingSink{state};
+
+    auto& registry = ylog::Registry::instance();
+    auto logger = registry.create_async(
+        "async-outlive",
+        ylog::AsyncLoggerConfig{.sinks = ylog::make_sinks(ylog::AnySink{view, "%v"})});
+    logger->info({}, "before-drop");
+
+    // drop 只摘除表项；调用方仍持有的句柄让组件继续存活。
+    EXPECT_TRUE(registry.drop("async-outlive"));
+    EXPECT_FALSE(registry.contains("async-outlive"));
+    logger->info({}, "after-drop");
+    ASSERT_TRUE(view.wait_for(2, std::chrono::milliseconds(1000)));
+
+    // 最后一个句柄释放时才停机排空。
+    logger.reset();
+    EXPECT_EQ(view.snapshot().size(), 2u);
 }

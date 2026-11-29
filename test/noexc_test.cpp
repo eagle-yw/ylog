@@ -424,13 +424,13 @@ auto main() -> int {
     std::filesystem::remove_all(directory);
 
     auto& registry = ylog::Registry::instance();
-    auto& named = registry.create("noexc-app");
-    named.set_level(ylog::Level::Debug);
-    check(registry.get("noexc-app") == &named, "registry stores logger");
+    auto named = registry.create(ylog::LoggerConfig{.name = "noexc-app"});
+    named->set_level(ylog::Level::Debug);
+    check(registry.get("noexc-app") == named, "registry stores logger");
 
     // 异步组件在同一命名空间下注册，两个查找入口互不混淆。
-    auto& async_named = registry.create_async("noexc-async", ylog::AsyncLoggerConfig{});
-    check(registry.get_async("noexc-async") == &async_named, "registry stores async logger");
+    auto async_named = registry.create_async("noexc-async", ylog::AsyncLoggerConfig{});
+    check(registry.get_async("noexc-async") == async_named, "registry stores async logger");
     check(registry.get("noexc-async") == nullptr, "async name is not a sync logger");
 
     check(registry.drop("noexc-app"), "registry drops logger");
