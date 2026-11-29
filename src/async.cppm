@@ -4,6 +4,7 @@ import std;
 import :level;
 import :message;
 import :sink;
+import :staging;
 import :logger.base;
 import :async.queue;
 export import :async.types;
@@ -14,12 +15,40 @@ namespace ylog {
 
 namespace detail {
 
-// 生产者的文本 staging：跨调用保留容量，format_to 直接追加，入队时与槽位互换。
-// 与同步路径的 payload_buffer 一样，不支持同一线程重入 log()。
+// 异步路径的文本 staging：跨调用保留容量，format_to 直接追加，入队时与槽位互换。
 auto staging_message() -> OwnedMessage& {
     thread_local OwnedMessage message;
     return message;
 }
+
+// 拥有型 adapter：异步路径。文本与元信息写进线程局部的 OwnedMessage，
+// 入队时由队列与槽位互换缓冲。
+class owned_staging {
+public:
+    owned_staging() : message_(staging_message()) {}
+    owned_staging(const owned_staging&) = delete;
+    auto operator=(const owned_staging&) -> owned_staging& = delete;
+
+    auto begin() -> std::string& { return message_.begin(); }
+
+    auto attach(Level level,
+                std::string_view name,
+                SourceLocation location,
+                Timestamp timestamp) -> void {
+        message_.attach(Message(level, name, location, {}, timestamp));
+    }
+
+    auto view() const -> Message { return message_.view(); }
+
+    // 容量回收就是队列的缓冲互换，这里没有额外状态。
+    auto reclaim() -> void {}
+
+    // 入队需要拥有型对象本身。
+    auto owned() -> OwnedMessage& { return message_; }
+
+private:
+    OwnedMessage& message_;
+};
 
 // 一次入队丢失的上报文案与分发。Admission 已经带了「为什么丢 + 丢了哪些」，
 // 这里不再包一层同形结构，也不再另立一份同义枚举。
@@ -185,19 +214,14 @@ public:
         if (!should_log(level)) {
             return;
         }
-        // 文本直接写进线程局部的 staging 缓冲（容量跨次复用），不再由 std::format
-        // 返回新字符串。入队成功时 staging 与槽位互换，拿回可复用的旧缓冲；
-        // 文本必须被拥有，Message 只是视图。
-        // staging 是线程局部的：同一线程重入 log()（例如 formatter 或 err_handler 里
-        // 再记一条）会覆盖它，与同步路径 payload_buffer 的重入约束一致。
-        auto& staged = detail::staging_message();
-        auto& text = staged.begin();
-        std::format_to(std::back_inserter(text), format, std::forward<Args>(args)...);
-        // 时间戳在文本生成之后捕获，与改动前一致。
-        staged.attach(Message(level, name(), location, {}, current_time()));
+        // 文本与元信息写进线程局部 staging，入队时与槽位互换缓冲。
+        // 重入契约见 :staging。
+        auto staging = detail::owned_staging{};
+        detail::produce(staging, level, name(), location, [this] { return current_time(); },
+                        format, std::forward<Args>(args)...);
         // Flush 阈值在入队前折算：入队成功后由队列把屏障目标推到这一条。
         auto reached_flush_level = level >= flush_level();
-        auto admitted = queue_.admit(staged, reached_flush_level);
+        auto admitted = queue_.admit(staging.owned(), reached_flush_level);
         detail::notify_lost(admitted, err_handler_);
     }
 

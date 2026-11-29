@@ -73,7 +73,7 @@ _Avoid_: 序号、seq
 **准入**：生产者把一条消息交给队列的整个过程（`QueueBarrier::admit`），包括按 `OverflowPolicy` 等待空位、覆盖最旧或丢弃。它的耗时是交接成本的直接度量（诊断字段 `admit_ns`）。
 _Avoid_: 入队（只描述成功的那一支）、enqueue
 
-**Staging**：`AsyncLogger::log` 使用的线程局部文本缓冲（`detail::OwnedMessage`），跨调用保留容量；入队成功时与队列槽位互换，拿回槽位上一代的缓冲。同一线程重入 `log()`（例如 formatter 或 `err_handler` 里再记一条）会覆盖它，与同步路径 payload 缓冲的约束一致。
+**Staging**：消息生产的共享前导，`ylog:staging` 里定义 `begin / attach / view / reclaim` 协议，两个 adapter：同步借用线程局部 payload，异步拥有线程局部 `OwnedMessage`。入队成功时异步 adapter 与队列槽位互换缓冲。同一线程重入 `log()`（例如 formatter 或 `err_handler` 里再记一条）会覆盖同一块缓冲，因此不受支持；该契约只在 staging 模块陈述。
 _Avoid_: 临时字符串、临时缓冲、scratch buffer
 
 **Timestamp**：一次时间戳捕获。`tsc != 0` 时是待换算的原始硬件周期计数，`tsc == 0` 时 `value` 已是墙钟。两种形态让 TSC 与直接取时的时钟共用同一个传递类型。

@@ -55,12 +55,12 @@ sequenceDiagram
 
 ## 2. 异步日志：入队
 
-`AsyncLogger::log` 把文本用 `std::format_to` 写进线程局部的 staging `OwnedMessage`，
-接上只带元信息的 `Message` header，再与队列槽位互换文本缓冲。生产者不等待
-sink 落盘。
+`AsyncLogger::log` 与同步路径共用 `ylog:staging` 的 `produce`：文本用 `std::format_to`
+写进线程局部的 staging `OwnedMessage`，接上只带元信息的 `Message` header，再与队列
+槽位互换文本缓冲。生产者不等待 sink 落盘。
 
 - staging 是线程局部的：同一线程重入 `log()`（formatter 或 `err_handler` 里再记一条）
-  会覆盖它，与同步路径 payload 缓冲的约束一致。
+  会覆盖它。重入契约只在 `ylog:staging` 陈述，同步与异步路径一致。
 - 时间戳由 logger 创建期选定的时钟给出（默认 TSC）；`Message` 只存 `Timestamp`，
   `timestamp()` 首次读取时才换算并缓存。异步路径因此把 TSC 换算留给
   工作线程，System / User 时钟则已经是墙钟。

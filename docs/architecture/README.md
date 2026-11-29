@@ -38,6 +38,7 @@ flowchart TB
 
     subgraph Core["共享核心"]
         BASE["BasicLogger 模板基类（公开）<br/>name / level / flush_level / sinks / clock"]
+        STAGING["detail::staging<br/>begin / attach / view / reclaim"]
         SINKSET["detail::SinkSet<br/>顺序扇出 + 失败锁存"]
         ANYSINK["AnySink<br/>类型擦除 + formatter + 颜色"]
         FMT["Formatter / PatternFormatter"]
@@ -77,6 +78,10 @@ flowchart TB
 
     LOGGER --> BASE
     ASYNC --> BASE
+    LOGGER --> STAGING
+    ASYNC --> STAGING
+    STAGING --> MSG
+    STAGING --> LEVEL
     BASE --> SINKSET
     BASE --> MSG
     LOGGER --> MSG
@@ -115,6 +120,8 @@ flowchart TB
 - `Logger` 与 `AsyncLogger` 共享公开基类 `BasicLogger`，差异只在写入路径：同步直写，
   异步入队。基类位于导出分区 `ylog:logger.base`，`import ylog` 即可看到完整成员表；
   实现仍只有一份。
+- 两条 `log()` 的生产前导共用 `ylog:staging`：同步用 `borrowed_staging`，异步用
+  `owned_staging`，级别门之后只保留投递决定。重入契约只在该分区陈述一次。
 - 每个 `AnySink` 持有独立 `Formatter` 克隆，因此同一个 logger 的不同 sink 可以有不同
   pattern，互不影响。
 - 文件类 sink 共用 `ylog:sink.file.target`（流生命周期、轮转顺序、失败策略与重试）与
@@ -131,6 +138,7 @@ flowchart BT
     LEVEL["ylog:level"]
     CLOCKTYPES["ylog:clock.types"]
     CLOCK["ylog:clock"]
+    STAGING["ylog:staging"]
     MESSAGE["ylog:message"]
     FORMATTER["ylog:formatter"]
     SINK["ylog:sink"]
@@ -153,6 +161,8 @@ flowchart BT
 
     MESSAGE --> LEVEL
     MESSAGE --> CLOCKTYPES
+    STAGING --> MESSAGE
+    STAGING --> LEVEL
     CLOCK --> CLOCKTYPES
     FORMATTER --> MESSAGE
     FORMATTER --> CLOCK
@@ -171,10 +181,12 @@ flowchart BT
     BASE --> CLOCK
     LOGGER --> BASE
     LOGGER --> CLOCKTYPES
+    LOGGER --> STAGING
     QUEUE --> MESSAGE
     QUEUE --> ASYNCTYPES
     ASYNC --> BASE
     ASYNC --> QUEUE
+    ASYNC --> STAGING
     ASYNC --> CLOCKTYPES
     ASYNC --> ASYNCTYPES
     REGISTRY --> LOGGER
@@ -199,8 +211,9 @@ flowchart BT
 ```
 
 依赖保持单向：`level` / `clock.types` → `message` → `formatter` → `sink` → `logger.base` →
-`logger` / `async` → `registry` → `logging`。`clock` 是实现分区，只被 `formatter`、
-`logger.base` 与按日 sink 使用；公开面只导出 `clock.types`。`logging` 单独成区是为了避免 `registry` 与 `logger` 的分区循环
+`logger` / `async` → `registry` → `logging`。`staging` 只被 `logger` / `async` 使用；
+`clock` 是实现分区，只被 `formatter`、`logger.base` 与按日 sink 使用；公开面只导出
+`clock.types`。`logging` 单独成区是为了避免 `registry` 与 `logger` 的分区循环
 （`default_logger()` 需要同时用到两者）。
 
 ## 4. 核心类型职责
@@ -216,6 +229,7 @@ flowchart BT
 | `AnySink` | [sink.cppm](../../src/sinks/sink.cppm) | 类型擦除、格式化、上色、两级锁 | 选择目的地 |
 | `SinkSet` | [sink.cppm](../../src/sinks/sink.cppm) | 顺序扇出、逐 sink 失败锁存 | 具体 I/O |
 | `BasicLogger` | [logger_base.cppm](../../src/logger_base.cppm) | 名称/级别/flush 阈值/sink 集合/级别便捷方法 | 写入策略 |
+| `detail::staging` | [staging.cppm](../../src/staging.cppm) | 生产前导、借用 adapter、重入契约 | 拥有型 adapter（在 `:async`） |
 | `Logger` | [logger.cppm](../../src/logger.cppm) | 调用线程格式化并同步扇出 | 队列、线程 |
 | `AsyncLogger` | [async.cppm](../../src/async.cppm) | 入队、工作线程、丢弃上报、flush 屏障 | Sink 协议实现 |
 | `QueueBarrier` | [async_queue.cppm](../../src/async_queue.cppm) | 有界队列、序号、溢出策略、停止排空 | 格式化与 I/O |
