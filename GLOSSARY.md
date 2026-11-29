@@ -31,7 +31,7 @@ _Avoid_: 空 sink、noop sink
 **OstreamSink**：把行写进调用方给定的任意 `std::ostream` 的 Sink。不拥有 stream，生命周期由调用方保证；颜色按 `ColorMode` 配置，非 `std::cout` / `std::cerr` 的输出一律按非终端定型。
 _Avoid_: stream sink、stderr sink
 
-**CallbackSink**：把格式化后的整行交给调用方函数的 Sink。级别与 logger 名需由 pattern 自带；回调在输出锁下调用，因此不得重入同一个 logger。
+**CallbackSink**：把格式化后的整行交给调用方函数的 Sink。级别与 logger 名需由 pattern 自带；回调在 AnySink 的锁下调用，因此不得重入同一个 logger。
 _Avoid_: handler sink、lambda sink
 
 **RingBufferStore**：环形缓冲的读句柄，与被写入的 Sink 分离，由调用方持有。容量在构造期固定，读取方可在任意线程。它只存行，不参与格式化，也不属于 Sink。

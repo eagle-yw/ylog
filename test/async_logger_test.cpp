@@ -835,7 +835,7 @@ TEST(AsyncLoggerTest, ConcurrentFlushAfterStopIsSafeAndComplete) {
         logger.stop();
 
         // 停止后没有 worker 可排队，多个调用线程会各自 flush sink；AnySink 的
-        // output_mutex_ 保证同一 sink 串行。这里断言这条路径既不死锁也不丢内容。
+        // AnySink 的单锁保证同一 sink 串行。这里断言这条路径既不死锁也不丢内容。
         auto pool = std::vector<std::jthread>{};
         for (int tid = 0; tid < 4; ++tid) {
             pool.emplace_back([&logger] {

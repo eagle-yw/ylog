@@ -43,7 +43,7 @@ struct sink_traits {
     static constexpr bool has_color = requires(const T& sink) { sink.color_mode(); };
 };
 
-// 每条日志落到本线程的暂存缓冲：格式化在输出锁之外完成，无法复用 sink 内的
+// 每条日志落到本线程的暂存缓冲：AnySink 的格式化也在锁内完成，无法复用 sink 内的
 // 共享缓冲；按线程复用，避免每条日志一次分配。
 // 注意：自定义 flag 处理器不得在同一条消息的格式化过程中再次记录日志，
 // 否则会覆盖本缓冲（重入不受支持）。
@@ -92,13 +92,13 @@ inline auto apply_color(std::string& line, Level level, ColorRange range) -> voi
 // 类型擦除 sink，持有独立 formatter。
 // 每个 AnySink 可有不同 pattern（spdlog 的"formatter 归属 sink"设计）。
 //
-// 并发契约（两级锁，从不嵌套）：
-// - formatter_mutex_ 保护 formatter 实例与配置变更（set_pattern / set_formatter）；
-// - output_mutex_    保护底层 sink 的输出设备（write / flush）。
-// write() 先在 formatter_mutex_ 下把消息格式化到线程局部缓冲，释放后再取
-// output_mutex_ 输出；因此某线程在等 I/O 时，其他线程仍可并行格式化。
-// 格式化本身仍是串行的：PatternFormatter 缓存 tm，且自定义 flag 处理器按契约
-// 有状态（format 非 const），同一个 formatter 实例不能被多线程同时 format。
+// 并发契约（每 sink 单锁）：mutex_ 同时保护 formatter 实例、配置变更（set_pattern /
+// set_formatter）与底层输出设备。write() 在锁内完成「格式化 → 上色 → 写出」。
+//
+// 单锁意味着某线程等 I/O 时其他线程不能并行格式化，这是有意识的取舍：
+// PatternFormatter 缓存 tm，且自定义 flag 处理器按契约有状态（format 非 const），
+// 同一个 formatter 实例本来就不能被多线程同时 format；而一次锁的往返在干净环境
+// 实测约 10 ns（见 specs/any-sink-single-lock.md）。
 export class AnySink {
 public:
     template <Sink T>
@@ -132,33 +132,27 @@ public:
 
     ~AnySink() = default;
 
-    // 格式化在输出临界区之外：先写线程局部缓冲，再短暂持锁交给底层 sink。
+    // 格式化、上色与写出在同一次临界区内：锁外的并发格式化不再存在。
     auto write(const Message& message) -> void {
         auto& scratch = detail::scratch_buffer();
-        auto range = ColorRange{};
         scratch.clear();
-        {
-            std::lock_guard lock(formatter_mutex_);
-            // 文本与颜色区间由同一次 format 交出，不需要第二次调用。
-            range = formatter_->format(message, scratch);
+        std::lock_guard lock(mutex_);
+        // 文本与颜色区间由同一次 format 交出，不需要第二次调用。
+        auto range = formatter_->format(message, scratch);
+        // 上色在这里：formatter 只交出区间，sink 只收一行字符串。
+        if (model_->color_mode() != ColorMode::Never) {
+            detail::apply_color(scratch, message.level(), range);
         }
-        {
-            std::lock_guard lock(output_mutex_);
-            // 上色在这里：formatter 只交出区间，sink 只收一行字符串。
-            if (model_->color_mode() != ColorMode::Never) {
-                detail::apply_color(scratch, message.level(), range);
-            }
-            model_->write(scratch);
-        }
+        model_->write(scratch);
     }
 
     auto flush() -> void {
-        std::lock_guard lock(output_mutex_);
+        std::lock_guard lock(mutex_);
         model_->flush();
     }
 
     auto set_pattern(std::string_view pattern) -> void {
-        std::lock_guard lock(formatter_mutex_);
+        std::lock_guard lock(mutex_);
         formatter_->set_pattern(pattern);
     }
 
@@ -168,13 +162,13 @@ public:
             ylog::detail::errors::fail_config<std::invalid_argument>(
                 "set_formatter requires a formatter");
         }
-        std::lock_guard lock(formatter_mutex_);
+        std::lock_guard lock(mutex_);
         formatter_ = std::move(formatter);
     }
 
     // 返回快照：字符串在锁内复制，调用方拿到的副本不会因并发的 set_pattern 失效。
     auto pattern() const -> std::string {
-        std::lock_guard lock(formatter_mutex_);
+        std::lock_guard lock(mutex_);
         return std::string(formatter_->pattern());
     }
 
@@ -211,15 +205,14 @@ private:
 
     std::unique_ptr<Concept> model_;
     std::unique_ptr<Formatter> formatter_;
-    mutable std::mutex formatter_mutex_;
-    std::mutex output_mutex_;
+    mutable std::mutex mutex_;
 };
 
 namespace detail {
 
 // sink 扇出集合：Logger 与 AsyncLogger 共用。
 //
-// 两级锁与 formatter 归属都在 AnySink 里，这里只负责「按顺序对每个
+// 单锁与 formatter 归属都在 AnySink 里，这里只负责「按顺序对每个
 // sink 做一次动作」。同步路径让异常照常外传；异步路径用带回调的重载把失败收敛成上报。
 //
 // 存储是两个等长向量：sinks_ 必须是 AnySink 的连续数组（下标接口按索引直接访问元素），

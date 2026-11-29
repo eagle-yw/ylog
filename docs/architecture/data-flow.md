@@ -33,9 +33,9 @@ sequenceDiagram
         loop 每个 AnySink，按创建顺序
             S->>A: write(message)
             A->>A: scratch.clear()
-            A->>F: format(message, scratch)<br/>持有 formatter_mutex_<br/>返回上色区间
+            A->>F: format(message, scratch)<br/>持有 AnySink 锁<br/>返回上色区间
             F-->>A: 整行文本与 ColorRange
-            A->>A: 取 output_mutex_<br/>若 color_mode != Never<br/>按区间插入 ANSI
+            A->>A: 若 color_mode != Never<br/>按区间插入 ANSI
             A->>K: write(scratch)
         end
         opt level >= flush_level()
@@ -359,7 +359,7 @@ sequenceDiagram
 
 ## 8. 大小轮转：RotatingFileSink
 
-大小轮转由 `AnySink` 在输出锁下调用。三个文件 sink 共用 `file_target`，轮转顺序固定为
+大小轮转由 `AnySink` 在锁内调用。三个文件 sink 共用 `file_target`，轮转顺序固定为
 flush 旧文件 → close → 策略删备份/改名 → reopen；reopen 失败只上报，下一次写入会再次
 触发轮转。打开成功后才由策略重置大小，再写本条消息。
 
@@ -372,7 +372,7 @@ sequenceDiagram
     participant FS as file_stream
     participant OS as 文件系统
 
-    A->>R: write(line)<br/>持有 output_mutex_
+    A->>R: write(line)<br/>持有 AnySink 锁
     R->>T: write(line)
     T->>R: strategy.should_rotate(line.size())
     opt 超过阈值
@@ -406,7 +406,7 @@ sequenceDiagram
     participant OS as 文件系统
     participant CLK as clock
 
-    A->>D: write(line)<br/>持有 output_mutex_
+    A->>D: write(line)<br/>持有 AnySink 锁
     D->>T: write(line)
     T->>D: strategy.should_rotate：now = clock()
     alt now >= next_rotation

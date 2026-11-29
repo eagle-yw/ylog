@@ -248,7 +248,7 @@ flowchart BT
 | `TimestampClock` / `Timestamp` | [clock_types.cppm](../../src/clock/clock_types.cppm) | 时钟源接口与时间戳捕获类型 | 具体取时方式 |
 | `TscClock` / `SystemClock` / `UserClock` | [clock/](../../src/clock) | 三种内置时钟的实现 | 时钟选择 |
 | `PatternFormatter` | [formatter.cppm](../../src/formatter.cppm) | pattern 编译、时间缓存、颜色区间 | 写输出设备 |
-| `AnySink` | [sink.cppm](../../src/sinks/sink.cppm) | 类型擦除、格式化、上色、两级锁 | 选择目的地 |
+| `AnySink` | [sink.cppm](../../src/sinks/sink.cppm) | 类型擦除、格式化、上色、单锁 | 选择目的地 |
 | `SinkSet` | [sink.cppm](../../src/sinks/sink.cppm) | 顺序扇出、逐 sink 失败锁存 | 具体 I/O |
 | `BasicLogger` | [logger_base.cppm](../../src/logger_base.cppm) | 名称/级别/flush 阈值/sink 集合/级别便捷方法 | 写入策略 |
 | `detail::staging` | [staging.cppm](../../src/staging.cppm) | 生产前导、两个 adapter、重入契约 | 具体 logger 的投递决定 |
@@ -308,8 +308,7 @@ flowchart LR
 | 位置 | 保护对象 | 规则 |
 | --- | --- | --- |
 | `BasicLogger::level_` / `flush_level_` | 运行期可改配置 | `std::atomic` + relaxed 读写，热路径只读一次 |
-| `AnySink::formatter_mutex_` | formatter 实例、pattern 变更 | 格式化与上色区间在同一次调用内交出 |
-| `AnySink::output_mutex_` | 底层输出设备 | 只包住 `write` / `flush`，不嵌套 formatter 锁 |
+| `AnySink::mutex_` | formatter 实例、pattern 变更、底层输出设备 | 格式化、上色与写出在同一次临界区；格式化与 I/O 不重叠 |
 | `QueueBarrier::mutex_` | 队列、序号、屏障状态 | 锁内不做 sink I/O，不调 `ErrorHandler` |
 | `QueueBarrier` 三个条件变量 | 有活可干 / 有空间 / 已落盘 | `cv_ready_`、`cv_space_`、`cv_flushed_` 各司其职 |
 | `Registry::mutex_` | 名称表 | 不在持锁时 flush 或析构异步组件 |
@@ -317,7 +316,7 @@ flowchart LR
 | `RingBufferStore::mutex_` | 环形缓冲读写 | sink 家族中唯一的读侧锁 |
 | `detail::localtime_threadsafe` 的静态锁 | `std::localtime` 静态缓冲区 | formatter 与按日 sink 各自持有同类锁 |
 
-**锁顺序约束**：`formatter_mutex_` 与 `output_mutex_` 从不嵌套；`QueueBarrier::mutex_` 在
+**锁顺序约束**：`AnySink::mutex_` 在投递期间单独持有；`QueueBarrier::mutex_` 在
 投递、flush、上报之前释放；`Registry::mutex_` 不跨到异步组件的排空与 sink I/O。
 
 ## 6. 关键不变量
@@ -344,7 +343,7 @@ flowchart LR
 
 | 扩展点 | 接入方式 | 约束 |
 | --- | --- | --- |
-| 自定义 Sink | 实现 `write(std::string_view)`，经 `AnySink{sink, pattern}` 放进 `LoggerConfig::sinks` | 行视图只在 `write` 期间有效；实现本身无锁，由 `AnySink::output_mutex_` 串行化 |
+| 自定义 Sink | 实现 `write(std::string_view)`，经 `AnySink{sink, pattern}` 放进 `LoggerConfig::sinks` | 行视图只在 `write` 期间有效；实现本身无锁，由 `AnySink::mutex_` 串行化 |
 | 自定义 pattern flag | `PatternFormatter::add_flag(char, handler)`，满足 `PatternFlag` concept | handler 可复制、`format` 非 const；同一 formatter 不会被多线程并发 format |
 | 自定义 Formatter | 实现 `Formatter` 并 `clone()`，经 `AnySink{sink, std::unique_ptr<Formatter>}` 注入 | 必须提供 `pattern()`；`format()` 返回本次上色区间（无颜色时返回空区间） |
 | 自定义颜色行为 | sink 提供可选 `color_mode()`，由 `AnySink` 执行上色 | 返回 `Never` 的 sink 永不着色 |

@@ -15,7 +15,7 @@ export struct CallbackConfig {
 
 // 把行交给调用方提供的函数。实现 Sink 概念。
 //
-// 回调在 AnySink::output_mutex_ 下调用：回调内不得再向同一个 logger 记录（重入不受支持，
+// 回调在 AnySink 的锁下调用：回调内不得再向同一个 logger 记录（重入不受支持，
 // 与 pattern flag、err_handler 的既有约定一致）。回调抛出的异常收敛成一次 err_handler
 // 上报，logger 的其它 sink 与后续日志不受影响。
 export class CallbackSink {
