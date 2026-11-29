@@ -32,6 +32,20 @@ inline auto validate_file_config(FileConfig config) -> FileConfig {
     return config;
 }
 
+// 校验后的 FileConfig 转成 target 的打开配置：FileSink 只提供「不轮转」策略，
+// 失败策略固定 latch。
+inline auto make_file_target_config(FileConfig config) -> file_target_config {
+    auto validated = validate_file_config(std::move(config));
+    return file_target_config{
+        .sink_name = "file sink",
+        .path = validated.filename,
+        .truncate = validated.truncate_on_open,
+        .on_config_failure = fail_file_config,
+        .handler = std::move(validated.err_handler),
+        .policy = failure_policy::latch,
+    };
+}
+
 }  // namespace detail
 
 // 输出到文件。与轮转 / 按日共用 file_target：父目录创建、失败策略与打开顺序都只有一份。
@@ -43,14 +57,7 @@ public:
         : FileSink(FileConfig{.filename = std::string(filename)}) {}
 
     explicit FileSink(FileConfig config)
-        : config_(detail::validate_file_config(std::move(config))),
-          target_("file sink",
-                  config_.filename,
-                  config_.truncate_on_open,
-                  detail::fail_file_config,
-                  config_.err_handler,
-                  detail::failure_policy::latch,
-                  detail::no_rotation{}) {}
+        : target_(detail::make_file_target_config(std::move(config)), detail::no_rotation{}) {}
 
     FileSink(const FileSink&) = delete;
     auto operator=(const FileSink&) -> FileSink& = delete;
@@ -62,7 +69,6 @@ public:
     auto flush() -> void { target_.flush(); }
 
 private:
-    FileConfig config_;
     detail::file_target<detail::no_rotation> target_;
 };
 

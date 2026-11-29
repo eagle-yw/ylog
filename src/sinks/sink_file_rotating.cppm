@@ -120,13 +120,15 @@ export class RotatingFileSink {
 public:
     explicit RotatingFileSink(RotatingFileConfig config)
         : state_(detail::make_rotating_state(std::move(config))),
-          target_(detail::rotating_sink_name,
-                  state_.config.filename,
-                  state_.config.truncate_on_open,
-                  detail::fail_rotating_config,
-                  state_.config.err_handler,
-                  detail::failure_policy::every,
-                  detail::rotating_strategy{&state_}) {
+          target_(detail::file_target_config{
+                       .sink_name = detail::rotating_sink_name,
+                       .path = state_.config.filename,
+                       .truncate = state_.config.truncate_on_open,
+                       .on_config_failure = detail::fail_rotating_config,
+                       .handler = state_.config.err_handler,
+                       .policy = detail::failure_policy::every,
+                   },
+                   detail::rotating_strategy{&state_}) {
         // 大小在流打开之后测量：truncate_on_open 时旧内容已清空。
         state_.current_size = detail::file_size_or_zero(state_.config.filename);
         if (state_.config.rotate_on_open && state_.current_size > state_.config.max_size) {
@@ -141,14 +143,14 @@ public:
     RotatingFileSink(RotatingFileSink&& other) noexcept
         : state_(std::move(other.state_)),
           target_(std::move(other.target_)) {
-        target_.strategy().state = &state_;
+        rebind_strategy();
     }
 
     auto operator=(RotatingFileSink&& other) noexcept -> RotatingFileSink& {
         if (this != &other) {
             state_ = std::move(other.state_);
             target_ = std::move(other.target_);
-            target_.strategy().state = &state_;
+            rebind_strategy();
         }
         return *this;
     }
@@ -159,6 +161,8 @@ public:
     auto flush() -> void { target_.flush(); }
 
 private:
+    auto rebind_strategy() -> void { target_.strategy().state = &state_; }
+
     detail::rotating_state state_;
     detail::file_target<detail::rotating_strategy> target_;
 };

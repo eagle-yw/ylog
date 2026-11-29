@@ -76,10 +76,11 @@ inline auto validate_daily_config(DailyFileConfig config) -> DailyFileConfig {
     return config;
 }
 
-// file target 的策略状态：构造期路径、下次边界与本进程创建的文件（保留记账）。
+// file target 的策略状态：构造期首个流的路径、下次边界与本进程创建的文件（保留记账）。
+// initial_path 只在构造时用来打开首个流；轮转后的路径由 rotation_plan 交给 target。
 struct daily_state {
     DailyFileConfig config;
-    std::filesystem::path current_path;
+    std::filesystem::path initial_path;
     std::chrono::system_clock::time_point next_rotation{};
     std::vector<std::filesystem::path> created_files;
 };
@@ -131,11 +132,11 @@ struct daily_strategy {
 inline auto make_daily_state(DailyFileConfig config) -> daily_state {
     auto state = daily_state{};
     state.config = validate_daily_config(std::move(config));
-    // 与重构前一致：构造期取两次时钟（当前路径与下次边界各一次）。
-    state.current_path = daily_path(state.config.filename, state.config.clock());
+    // 与重构前一致：构造期取两次时钟（首个流的路径与下次边界各一次）。
+    state.initial_path = daily_path(state.config.filename, state.config.clock());
     state.next_rotation = next_midnight(state.config.clock());
-    if (!path_exists(state.current_path)) {
-        state.created_files.push_back(state.current_path);
+    if (!path_exists(state.initial_path)) {
+        state.created_files.push_back(state.initial_path);
     }
     return state;
 }
@@ -146,12 +147,14 @@ export class DailyFileSink {
 public:
     explicit DailyFileSink(DailyFileConfig config)
         : state_(detail::make_daily_state(std::move(config))),
-          target_(detail::daily_sink_name,
-                  state_.current_path,
-                  state_.config.truncate_on_open,
-                  detail::fail_daily_config,
-                  state_.config.err_handler,
-                  detail::failure_policy::every,
+          target_(detail::file_target_config{
+                      .sink_name = detail::daily_sink_name,
+                      .path = state_.initial_path,
+                      .truncate = state_.config.truncate_on_open,
+                      .on_config_failure = detail::fail_daily_config,
+                      .handler = state_.config.err_handler,
+                      .policy = detail::failure_policy::every,
+                  },
                   detail::daily_strategy{&state_}) {}
 
     DailyFileSink(const DailyFileSink&) = delete;
@@ -161,14 +164,14 @@ public:
     DailyFileSink(DailyFileSink&& other) noexcept
         : state_(std::move(other.state_)),
           target_(std::move(other.target_)) {
-        target_.strategy().state = &state_;
+        rebind_strategy();
     }
 
     auto operator=(DailyFileSink&& other) noexcept -> DailyFileSink& {
         if (this != &other) {
             state_ = std::move(other.state_);
             target_ = std::move(other.target_);
-            target_.strategy().state = &state_;
+            rebind_strategy();
         }
         return *this;
     }
@@ -179,6 +182,8 @@ public:
     auto flush() -> void { target_.flush(); }
 
 private:
+    auto rebind_strategy() -> void { target_.strategy().state = &state_; }
+
     detail::daily_state state_;
     detail::file_target<detail::daily_strategy> target_;
 };

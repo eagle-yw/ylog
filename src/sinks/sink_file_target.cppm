@@ -17,6 +17,17 @@ struct rotation_plan {
     bool truncate_on_open{false};
 };
 
+// file target 的打开配置：三个文件 sink 都以同一组字段构造 target，
+// 打包成一个结构，避免 7 个位置参数在三个调用点各自排布。
+struct file_target_config {
+    std::string_view sink_name;
+    std::filesystem::path path;
+    bool truncate{false};
+    config_failure on_config_failure{};
+    ErrorHandler handler{};
+    failure_policy policy{failure_policy::latch};
+};
+
 // 不轮转的策略：FileSink 用。
 struct no_rotation {
     auto should_rotate(std::size_t) const -> bool { return false; }
@@ -32,14 +43,10 @@ struct no_rotation {
 //   on_written(bytes)         写成功后推进计数 / 触发保留清理
 class file_target_base {
 protected:
-    file_target_base(std::string_view sink_name,
-                     const std::filesystem::path& path,
-                     bool truncate,
-                     config_failure on_config_failure,
-                     ErrorHandler handler,
-                     failure_policy policy)
-        : stream_(file_stream::open(sink_name, path, truncate, on_config_failure,
-                                    std::move(handler), policy)) {}
+    explicit file_target_base(file_target_config config)
+        : stream_(file_stream::open(config.sink_name, config.path, config.truncate,
+                                    config.on_config_failure, std::move(config.handler),
+                                    config.policy)) {}
 
 public:
     file_target_base(const file_target_base&) = delete;
@@ -70,15 +77,8 @@ private:
 template <typename Strategy>
 class file_target final : private file_target_base {
 public:
-    file_target(std::string_view sink_name,
-                const std::filesystem::path& path,
-                bool truncate,
-                config_failure on_config_failure,
-                ErrorHandler handler,
-                failure_policy policy,
-                Strategy strategy)
-        : file_target_base(sink_name, path, truncate, on_config_failure, std::move(handler), policy),
-          strategy_(std::move(strategy)) {
+    file_target(file_target_config config, Strategy strategy)
+        : file_target_base(std::move(config)), strategy_(std::move(strategy)) {
         static_assert(requires(Strategy& candidate, std::size_t incoming,
                                const rotation_plan& plan) {
             { candidate.should_rotate(incoming) } -> std::same_as<bool>;
