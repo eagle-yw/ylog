@@ -12,11 +12,6 @@ import :detail.platform;
 
 namespace ylog {
 
-// 拥有型消息定义在本分区末尾；前向声明供 Message 的私有重建构造函数授权。
-namespace detail {
-class OwnedMessage;
-}
-
 // 源位置。默认构造即在调用点捕获位置，无需宏。
 // 用法：logger.info({}, "msg {}", value) —— {} 触发默认构造捕获。
 //
@@ -139,18 +134,38 @@ auto reflected(const T& object) -> Reflected<T> {
     return Reflected<T>{object};
 }
 
+// 一次记录的元信息。公开聚合，供拥有型消息重建视图时原样带走；
+// 字段都是捕获值或借用视图，不引入额外生命周期。
+export struct MessageFields {
+    Level level = Level::Info;
+    std::string_view logger_name;
+    // 默认是无来源：不能触发 SourceLocation 的默认构造，否则会捕获本文件的位置。
+    SourceLocation location{std::string_view{}, 0, std::string_view{}};
+    // 原始 TSC 或已经换算好的墙钟，由时钟模块决定。
+    Timestamp timestamp{};
+    std::size_t thread_id{0};
+};
+
 // 日志消息：一次记录的元信息与已格式化文本的结合体，是格式化与输出之间的传递单位。
 //
 // 非拥有视图：logger_name 指向 logger 的常驻名字；formatted 的存储由
 // 调用方保证——同步路径是本次 write 期间的 payload 缓冲，异步路径是队列里的
-// OwnedMessage 文本。同步路径因此不必为文本分配，异步投递由同分区的
-// detail::OwnedMessage 重建视图。
+// OwnedMessage 文本。同步路径因此不必为文本分配，异步投递由 detail::OwnedMessage
+// 用自己的副本重建视图。
+//
+// 元信息以 MessageFields 公开：拥有型消息与测试可以构造完整记录，但文本与来源
+// 仍是借用视图，只在本次投递期间有效。
 //
 // timestamp 与 thread_id 在构造点捕获：异步投递报告的是生产者线程与产生时刻。
 // timestamp 在构造点取一次：默认构造只记录原始 TSC，读取 timestamp() 时才换算成
 // 墙钟；logger 传入的 Timestamp 可能已经带墙钟（System / User 时钟）。
 export class Message {
 public:
+    // 完整记录：任何真实捕获都可以用它重建视图，不重新取时、不重新捕获线程 id。
+    Message(MessageFields fields, std::string_view formatted)
+        : fields_(fields),
+          formatted_(formatted) {}
+
     // 时钟模块给出的时间戳：TSC 形态只存原始计数，墙钟形态直接存值。
     // 真正的换算发生在读取 timestamp() 的线程（同步路径同线程，异步路径是 worker）。
     Message(Level level,
@@ -158,12 +173,12 @@ public:
             SourceLocation location,
             std::string_view formatted,
             Timestamp timestamp)
-        : level_(level),
-          logger_name_(logger_name),
-          location_(location),
-          formatted_(formatted),
-          timestamp_(timestamp),
-          thread_id_(ylog::detail::platform::thread_id()) {}
+        : Message(MessageFields{.level = level,
+                                .logger_name = logger_name,
+                                .location = location,
+                                .timestamp = timestamp,
+                                .thread_id = ylog::detail::platform::thread_id()},
+                  formatted) {}
 
     // 显式墙钟时间：固定时间用例与 pattern oracle 使用。
     Message(Level level,
@@ -173,11 +188,13 @@ public:
             std::chrono::system_clock::time_point timestamp)
         : Message(level, logger_name, location, formatted, Timestamp::from_wall_clock(timestamp)) {}
 
-    // 以同一份元信息（含时间戳与线程 id）和新的文本视图复制一条消息。
-    // 只有同分区的 detail::OwnedMessage 用它把拥有型文本与来源接回视图。
-    auto level() const -> Level { return level_; }
-    auto logger_name() const -> std::string_view { return logger_name_; }
-    auto location() const -> const SourceLocation& { return location_; }
+    // 元信息快照：拥有型消息据此重建视图。
+    auto fields() const -> MessageFields { return fields_; }
+
+    auto level() const -> Level { return fields_.level; }
+    auto logger_name() const -> std::string_view { return fields_.logger_name; }
+    // 按值返回：来源可能是拥有型消息里的副本，引用会诱使调用方保存。
+    auto location() const -> SourceLocation { return fields_.location; }
     auto formatted() const -> std::string_view { return formatted_; }
     // TSC 形态只在第一次读取时换算，之后复用（multiple sinks / 多个时间字段）；
     // 已经带墙钟的形态也走同一个 resolve() 并缓存结果。
@@ -185,35 +202,17 @@ public:
     //
     auto timestamp() const -> std::chrono::system_clock::time_point {
         if (!resolved_timestamp_) {
-            resolved_timestamp_ = ylog::resolve(timestamp_);
+            resolved_timestamp_ = ylog::resolve(fields_.timestamp);
         }
         return *resolved_timestamp_;
     }
-    auto thread_id() const -> std::size_t { return thread_id_; }
+    auto thread_id() const -> std::size_t { return fields_.thread_id; }
 
 private:
-    // 拥有型消息用私有构造函数替换文本与来源；时间戳、已换算结果与生产者线程 id
-    // 原样保留，不重新取时、不重新捕获线程 id。
-    friend class detail::OwnedMessage;
-
-    Message(const Message& base, std::string_view text, SourceLocation location)
-        : level_(base.level_),
-          logger_name_(base.logger_name_),
-          location_(location),
-          formatted_(text),
-          timestamp_(base.timestamp_),
-          resolved_timestamp_(base.resolved_timestamp_),
-          thread_id_(base.thread_id_) {}
-
-    Level level_;
-    std::string_view logger_name_;
-    SourceLocation location_;
+    MessageFields fields_;
     std::string_view formatted_;
-    // 原始 TSC 或已经换算好的墙钟，由时钟模块决定。
-    Timestamp timestamp_;
     // 首次 timestamp() 的换算结果；只用于避免同一消息被多个 sink / 字段重复换算。
     mutable std::optional<std::chrono::system_clock::time_point> resolved_timestamp_;
-    std::size_t thread_id_;
 };
 
 namespace detail {
@@ -223,26 +222,24 @@ namespace detail {
 inline constexpr std::size_t max_retained_text_capacity{512};
 
 // 队列里的消息：Message 只是视图，而文本必须活到工作线程投递，
-// 因此队列持有 OwnedMessage——header 保存元信息，text 是唯一需要拥有的部分。
-// header 里的 logger 名视图指向 logger 的常驻名字；组件在排空完成后才析构，
+// 因此队列持有 OwnedMessage——fields 保存元信息，text 是唯一需要拥有的部分。
+// fields 里的 logger 名视图指向 logger 的常驻名字；组件在排空完成后才析构，
 // 所以工作线程访问期间它始终有效。
 //
 // 文本缓冲在 staging、槽位与批次条目之间用 swap 传递：任何一方都不销毁
-// 缓冲，稳态下生产者与消费者都不分配、不释放。header 里的 formatted_ 视图由
-// view() 在交换之后重建，不保存指向自身成员的视图。
+// 缓冲，稳态下生产者与消费者都不分配、不释放。formatted 视图由 view() 在交换
+// 之后重建，不保存指向自身成员的视图。
 //
 // 来源是例外：SourceLocation 显式构造时借用调用方的字符串，生产者可能先于 worker
 // 销毁它们。此时 OwnedMessage 复制 file / function，投递时再接到副本上。
-//
-// 定义在 Message 所在分区，是为了用同一个私有构造函数重建视图而不扩大公开接口。
 class OwnedMessage {
 public:
     OwnedMessage() = default;
 
-    // 生产者：文本已经写进 text_，这里接上 header 并复制临时来源。
+    // 生产者：文本已经写进 text_，这里接上元信息并复制临时来源。
     auto attach(Message header) -> void {
         auto location = header.location();
-        header_.emplace(header);
+        fields_.emplace(header.fields());
         if (location.transient()) {
             if (!file_) {
                 file_.emplace();
@@ -265,7 +262,7 @@ public:
     }
 
     auto swap(OwnedMessage& other) noexcept -> void {
-        header_.swap(other.header_);
+        fields_.swap(other.fields_);
         text_.swap(other.text_);
         file_.swap(other.file_);
         function_.swap(other.function_);
@@ -274,19 +271,19 @@ public:
     // 投递时的视图：文本指向 text_，来源指向本对象的副本（如有），其余元信息
     // （含生产者线程 id）原样带回。
     auto view() const -> Message {
-        assert(header_);
-        auto location = header_->location();
+        assert(fields_);
+        auto fields = *fields_;
         if (file_ && function_) {
             // 副本随本对象存活；这里重新构造视图，不保存指向自身成员的 string_view。
-            location = SourceLocation{std::string_view(*file_), header_->location().line(),
-                                      std::string_view(*function_)};
+            fields.location = SourceLocation{std::string_view(*file_), fields.location.line(),
+                                             std::string_view(*function_)};
         }
-        return Message(*header_, text_, location);
+        return Message(fields, text_);
     }
 
     // 丢弃/覆盖上报用：把文本移出去，丢失路径不再多拷一份。
     auto take_text() -> std::string {
-        header_.reset();
+        fields_.reset();
         file_.reset();
         function_.reset();
         return std::move(text_);
@@ -301,9 +298,9 @@ public:
     }
 
 private:
-    std::optional<Message> header_;
+    std::optional<MessageFields> fields_;
     std::string text_;
-    // 仅当来源借用调用方存储时非空；为空时 view() 直接用 header_ 里的静态来源。
+    // 仅当来源借用调用方存储时非空；为空时 view() 直接用 fields 里的静态来源。
     std::optional<std::string> file_;
     std::optional<std::string> function_;
 };

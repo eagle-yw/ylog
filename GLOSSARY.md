@@ -10,6 +10,9 @@ _Avoid_: 严重度、日志等级
 **Message**：一次日志记录的内容与其来源位置的结合体，是格式化与输出之间的传递单位。内容与 logger 名都是借用视图，只在同步投递期间有效；异步投递由内部拥有型消息保证文本存活，文本缓冲在 staging / 槽位 / 批次条目之间互换。默认构造由 logger 选定的时钟给出 `Timestamp`，`timestamp()` 首次读取时才换算成墙钟并缓存。
 _Avoid_: 日志条目、LogEntry、record
 
+**MessageFields**：一条记录的元信息聚合（`Level`、logger 名、`SourceLocation`、`Timestamp`、线程 id），公开只读构造与访问。`Message` 与拥有型消息用它交换元信息，不参与文本所有权。
+_Avoid_: 消息头、header、metadata
+
 **SourceLocation**：一条日志产生处的源文件、行号与函数信息。
 _Avoid_: 调用点、调用位置
 

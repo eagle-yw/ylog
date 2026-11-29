@@ -16,7 +16,7 @@ Mermaid，GitHub 可直接渲染。
 | 单一模块入口 | 调用方只 `import ylog;`，内部按 partition 拆分 | [ylog.cppm](../../src/ylog.cppm) |
 | Sink 是唯一输出目的地接缝 | `Sink` concept 只要求 `write(std::string_view)`；`flush` / `color_mode` 由 `detail::sink_traits` 统一探测；内置 sink 的 I/O 失败由 `failure_reporter` 按 latch / every 策略上报 | [sink.cppm](../../src/sinks/sink.cppm) |
 | sink 集合创建期定型 | 构造后不可增删，只能逐 sink 改 pattern / formatter；空集合合法，语义是丢弃 | [registry.cppm](../../src/registry.cppm) |
-| `Message` 是非拥有视图 | 同步路径借用 thread_local payload；异步路径由队列中的 `OwnedMessage` 拥有文本 | [message.cppm](../../src/message.cppm) |
+| `Message` 是非拥有视图 | 同步路径借用 thread_local payload；异步路径由队列中的 `OwnedMessage` 拥有文本；元信息以公开聚合 `MessageFields` 交换 | [message.cppm](../../src/message.cppm) |
 | 异步是独立组件 | `AsyncLogger` 不实现 `Sink`，每个实例独占一个工作线程与有界队列 | [async.cppm](../../src/async.cppm) |
 | Registry 持有共享句柄 | `create`/`get` 交出 `shared_ptr`；`drop` 只摘除表项，最后一个句柄释放时才析构（异步组件此时排空） | [registry.cppm](../../src/registry.cppm) |
 | 默认 logger 是 Registry 槽位 | `default` 保留、懒创建、常驻；初始集合恰好一个 `StdoutSink` | [registry.cppm](../../src/registry.cppm) |

@@ -45,8 +45,25 @@ concept HasOwnerRebase = requires(const T& message,
 }  // namespace
 
 TEST(MessageTest, OwnerRebaseIsNotPartOfPublicSurface) {
-    // with_text / with_location 只服务拥有型消息，已收进私有构造函数。
+    // with_text / with_location 只服务拥有型消息，已由 MessageFields 构造取代。
     static_assert(!HasOwnerRebase<ylog::Message>);
+}
+
+TEST(MessageTest, FieldsSnapshotRebuildsViewWithSameMetadata) {
+    auto source = ylog::SourceLocation{"file.cpp", 7, "function"};
+    auto original = ylog::Message(ylog::Level::Warning, "logger", source, "text",
+                                  std::chrono::system_clock::now());
+
+    auto fields = original.fields();
+    auto rebuilt = ylog::Message(fields, "other");
+
+    EXPECT_EQ(rebuilt.level(), ylog::Level::Warning);
+    EXPECT_EQ(rebuilt.logger_name(), "logger");
+    EXPECT_EQ(rebuilt.location().file(), "file.cpp");
+    EXPECT_EQ(rebuilt.location().line(), 7u);
+    EXPECT_EQ(rebuilt.formatted(), "other");
+    EXPECT_EQ(rebuilt.thread_id(), original.thread_id());
+    EXPECT_EQ(rebuilt.timestamp(), original.timestamp());
 }
 
 TEST(LoggerTest, LevelNamesFromTable) {
