@@ -14,16 +14,16 @@ import :async.types;
 namespace ylog {
 namespace detail {
 
-// 槽位与批次条目保留的文本容量上限（ADR-0015）。超过它的消息投递后不保留容量，
+// 槽位与批次条目保留的文本容量上限。超过它的消息投递后不保留容量，
 // 避免长时间运行时内存随最大消息放大；超过上限的消息仍允许逐条分配。
 inline constexpr std::size_t max_retained_text_capacity{512};
 
-// 队列里的消息：Message 只是视图（ADR-0012），而文本必须活到工作线程投递，
+// 队列里的消息：Message 只是视图，而文本必须活到工作线程投递，
 // 因此队列持有 OwnedMessage——header 保存元信息，text 是唯一需要拥有的部分。
 // header 里的 logger 名视图指向 logger 的常驻名字；组件在排空完成后才析构，
 // 所以工作线程访问期间它始终有效。
 //
-// 文本缓冲在 staging、槽位与批次条目之间用 swap 传递（ADR-0015）：任何一方都不销毁
+// 文本缓冲在 staging、槽位与批次条目之间用 swap 传递：任何一方都不销毁
 // 缓冲，稳态下生产者与消费者都不分配、不释放。header 里的 formatted_ 视图由
 // view() 在交换之后重建，不保存指向自身成员的视图。
 //
@@ -171,13 +171,13 @@ inline constexpr bool diagnostics_enabled =
 // 有界队列与 Flush 屏障的 owner。三条转换规则都在这里：入队（谁进来、满了怎么办）、
 // 屏障（等什么、什么时候结清）、停止（排空到哪为止）。
 //
-// 队列本身是无锁环（ADR-0014）：位置计数器即序号，入队与出队各自 CAS 一个单调递增
+// 队列本身是无锁环：位置计数器即序号，入队与出队各自 CAS 一个单调递增
 // 的位置。屏障 / 停止 / 等待仍由一把互斥量保护，但它只在「每批一次」「每次 flush」
 // 「停机」时获取，不再出现在每条消息的路径上。
 //
 // 接口的每个出口都把「需要调用方在锁外做的事」交出去：投递消息、落盘、上报。
-// 屏障/停止的结算规则见 ADR-0003（含「工作线程批量出队」与冻结目标两节）；
-// 存储与内存序见 ADR-0014。锁内不做 sink I/O，也不调 ErrorHandler。
+// 屏障/停止的结算规则是「工作线程批量出队、停止前冻结目标」；
+// 锁内不做 sink I/O，也不调 ErrorHandler。
 class QueueBarrier {
 public:
     QueueBarrier(std::size_t capacity, OverflowPolicy policy)
@@ -210,7 +210,7 @@ public:
     // 不额外推迟；停机排空只多走一趟循环。改动这个值要重跑 bench_async。
     static constexpr std::size_t max_batch{64};
 
-    // 批次条目与槽位保留的文本容量上限见 detail::max_retained_text_capacity（ADR-0015）。
+    // 批次条目与槽位保留的文本容量上限见 detail::max_retained_text_capacity。
 
     // 生产者的唯一入口。Block 在内部等空位，另外两种当场决定后果。
     // 成功时 message 与槽位互换缓冲，调用方拿回可复用的旧缓冲；丢失时文本被移出上报。
@@ -321,7 +321,7 @@ private:
     public:
         explicit Inflight(QueueBarrier& queue) : queue_(queue) {
             // 在途计数用 seq_cst：停机判据是「工作线程读 inflight」与「生产者读 stopping」
-            // 的 store-buffer 形态，两边都允许读到旧值就会静默丢一条（见 ADR-0014 内存序一节）。
+            // 的 store-buffer 形态，两边都允许读到旧值就会静默丢一条（见内存序说明）。
             queue_.inflight_.fetch_add(1, std::memory_order_seq_cst);
         }
 
@@ -434,7 +434,7 @@ inline auto QueueBarrier::try_pop(OwnedMessage& target) -> std::optional<std::si
                                                    std::memory_order_relaxed)) {
                 assert(slot.message);
                 // 与批次条目互换缓冲：条目拿到消息，槽位拿回条目上一代的缓冲。
-                // 认领即释放，容量语义与 ADR-0014 完全一致。
+                // 认领即释放，容量语义与无锁环一致。
                 target.swap(*slot.message);
                 // 槽位对 position + capacity 重新可写。
                 slot.sequence.store(writable_stamp(position + capacity_),
@@ -754,7 +754,7 @@ inline auto QueueBarrier::begin_stop() -> void {
     {
         std::lock_guard lock(mutex_);
         // seq_cst：停机判据与生产者的 stopping_ 读构成 store-buffer 形态的两半，
-        // 任一侧降级都可能让两个读都拿到旧值（见 ADR-0014「内存序」）。
+        // 任一侧降级都可能让两个读都拿到旧值（见内存序说明）。
         stopping_.store(true, std::memory_order_seq_cst);
     }
     cv_ready_.notify_all();

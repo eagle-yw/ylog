@@ -1018,7 +1018,7 @@ public:
     virtual auto pattern() const -> std::string_view = 0;
 
     // 最近一次 format 中 `%^`/`%$`（或 `%+` 的级别名）标出的区间，左闭右开。
-    // 默认 {0, 0} 表示没有可上色的区间：颜色由 AnySink 按这个区间拼接（ADR-0009）。
+    // 默认 {0, 0} 表示没有可上色的区间：颜色由 AnySink 按这个区间拼接。
     virtual auto color_range() const -> std::pair<std::size_t, std::size_t> { return {0, 0}; }
 };
 

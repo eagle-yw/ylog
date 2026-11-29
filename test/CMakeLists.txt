@@ -57,7 +57,7 @@ target_link_libraries(unit_test
 
 add_test(NAME unit_test COMMAND unit_test)
 
-# 稳态零分配回归：替换全局 operator new 计数，见 ADR-0015。
+# 稳态零分配回归：替换全局 operator new 计数。
 # 无异常构建在上方已 return()，这里的 bad_alloc 需要异常语义。
 add_executable(async_noalloc_test async_noalloc_test.cpp)
 

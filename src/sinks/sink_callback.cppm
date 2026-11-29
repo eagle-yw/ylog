@@ -7,7 +7,7 @@ import :detail.errors;
 namespace ylog {
 
 // 回调收到的是格式化后的整行（借用视图，只在调用期间有效）；级别与 logger 名需由
-// pattern 自带，见 ADR-0009 的 Known Divergence。
+// pattern 自带。
 export struct CallbackConfig {
     std::function<void(std::string_view)> fn;
     ErrorHandler err_handler{ylog_detail_errors::make_default_err_handler()};

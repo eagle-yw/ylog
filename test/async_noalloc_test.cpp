@@ -1,4 +1,4 @@
-// 稳态零分配回归（specs/async-hotpath-memory-wake.md NFR-1 / ADR-0015）。
+// 稳态零分配回归（specs/async-hotpath-memory-wake.md NFR-1）。
 //
 // 替换全局 operator new 计数：预热后写入固定长度消息，生产者与工作线程都不应再
 // 分配。用自定义 sink 的原子计数等待投递完成，避免 flush() 自身的屏障节点分配
@@ -18,7 +18,7 @@ import ylog;
 namespace {
 
 std::atomic<std::size_t> allocations{0};
-// 记录大块释放，用来确认超过保留上限的文本缓冲真的被收缩（ADR-0015）。
+// 记录大块释放，用来确认超过保留上限的文本缓冲真的被收缩。
 std::atomic<std::size_t> large_frees{0};
 
 auto count_allocation() -> void { allocations.fetch_add(1, std::memory_order_relaxed); }

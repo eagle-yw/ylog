@@ -1296,7 +1296,7 @@ TEST(AsyncLoggerTest, FlushRacingWithStopReturns) {
 }
 
 // 交接诊断计数：只在 YLOG_ASYNC_DIAGNOSTICS 构建里累加，默认构建全部保持 0。
-// 它不是稳定接口，只用来给「交接税」改进提供可重复的判据（见 ADR-0014）。
+// 它不是稳定接口，只用来给「交接税」改进提供可重复的判据。
 #if defined(YLOG_ASYNC_DIAGNOSTICS)
 TEST(AsyncLoggerTest, DiagnosticsCountQueueHandoffs) {
     auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{

@@ -95,7 +95,7 @@ cppreference `Standard library header <rcu> (C++26)`（P2545R4）：
 
 cppreference `C++26` 页面列出的相关条目：`Execution control library`（P2300R10 等）、`Parallel scheduler`（P2079R10、P3804R2）、`Coroutine task types`（P3552R3 等）、`A utility for creating execution environments`（P3325R5）。
 
-要点：senders/receivers 能表达"调度 → 格式化 → `bulk` 扇出 → `when_all` 收尾"，也带来了 C++26 的 `parallel_scheduler` 与 `task`。但它**不提供队列容量/溢出/背压策略**——这些仍需自建。用它替换 ADR-0003 的"每组件一个 jthread"，等于把一条已定决策重开成执行器选型，收益是结构化组合，代价是编译期与抽象成本。
+要点：senders/receivers 能表达"调度 → 格式化 → `bulk` 扇出 → `when_all` 收尾"，也带来了 C++26 的 `parallel_scheduler` 与 `task`。但它**不提供队列容量/溢出/背压策略**——这些仍需自建。用它替换「每组件一个 jthread」的既有决策，等于把一条已定决策重开成执行器选型，收益是结构化组合，代价是编译期与抽象成本。
 
 ### 8. C++26 零散工具（非并发专用，但影响 sink 实现）
 
@@ -174,29 +174,29 @@ spdlog 的 sink 由 `shared_ptr` 共享，所以"每 sink 一把锁"同时覆盖
 - 两个 `Logger` 各自 `append_sink(FileSink{"app.log"})` → 两个独立的 `ofstream`、两把锁、同一个文件 → 每 sink 加锁**不能**防止互相截断与交错。
 - 两个 `Logger` 各自持有默认 `StdoutSink` → 共享 `std::cout` 的 streambuf → 每 sink 加锁**不能**防止行内交错。
 
-这不是锁选型问题，是所有权粒度问题。可选解：文档声明"同一目标只允许一个 sink 实例"、在 `Registry` 层做路径唯一校验、或对控制台改用 `osyncstream`。引入 `shared_ptr<sink>` 会改变 `AnySink` 的值语义，并牵连 ADR-0005 的 per-sink `err_handler`，不建议为此重开。
+这不是锁选型问题，是所有权粒度问题。可选解：文档声明"同一目标只允许一个 sink 实例"、在 `Registry` 层做路径唯一校验、或对控制台改用 `osyncstream`。引入 `shared_ptr<sink>` 会改变 `AnySink` 的值语义，并牵连 per-sink `err_handler` 的错误契约，不建议为此重开。
 
 ### 建议（分层，最小改动优先）
 
 1. **同步路径：`AnySink` 内持一把 `std::mutex`**，覆盖 `write` / `flush` / `set_pattern` / `set_formatter`，与 spdlog 的 `base_sink` 同构。`Sink` concept 不变，`Logger` 不变，符合"`Sink` 是唯一 sink 接缝"的约束。锁的持有范围要短：只包 `formatter_->format` + `model_->write`，不包 `Logger` 的扇出循环（避免一把 logger 锁串起所有 sink 的尾延迟）。
 2. **控制台 sink 改用 `std::osyncstream` 成员 + 显式 `emit()`**，让同步粒度落在 `std::cout` / `std::cerr` 的 streambuf，覆盖跨 logger 的场景。这是标准库层保证，比自定义锁正确。
-3. **配置变更明确为配置期 API**：ADR-0004 已规定 `add_flag` "注册限配置期"，把 `Logger::set_pattern` / `AnySink::set_formatter` 一并写进同一条约束，就可以合法地不为其加锁；运行期热更新作为单独特性另立 ADR。
-4. **异步路径无需额外加锁**：ADR-0003 已保证每组件独占一个工作线程，sink 访问天然串行；此时 `AnySink` 的锁只会在"同步 Logger 与异步 Logger 共享同一 sink"时起作用，而 Ylog 的 `AnySink` 值语义本来就不共享。
-5. **`err_handler` 规定为不可重入**：锁内回调，若 handler 再写日志会自锁/递归。这条要写进 ADR-0005 的错误契约。
+3. **配置变更明确为配置期 API**：现有规范已规定 `add_flag`「注册限配置期」，把 `Logger::set_pattern` / `AnySink::set_formatter` 一并写进同一条约束，就可以合法地不为其加锁；运行期热更新作为单独特性另行设计。
+4. **异步路径无需额外加锁**：异步组件已保证每组件独占一个工作线程，sink 访问天然串行；此时 `AnySink` 的锁只会在"同步 Logger 与异步 Logger 共享同一 sink"时起作用，而 Ylog 的 `AnySink` 值语义本来就不共享。
+5. **`err_handler` 规定为不可重入**：锁内回调，若 handler 再写日志会自锁/递归。这条要写进 sink 的错误契约。
 6. **为未来留 seam**：把"The formatter 指针 + pattern 字符串"收进一个 `shared_ptr<const Config>`，读侧 `atomic_load` / `load(memory_order_acquire)`。今天用 `std::atomic<std::shared_ptr<T>>`（C++20，引用计数有 RMW 成本）；等到 libstdc++ 提供 `<hazard_pointer>`，把同一个 seam 换成 `protect()` 即可，公开接口不动。
 7. **可选 `NullMutex` 策略**：spdlog 用模板参数允许关锁。Ylog 可以用一个编译期策略（或 `YLOG_SINGLE_THREADED` 开关）给单线程用户去掉原子操作，符合"提供编译期开关"的既有规范。
 
 ### 不建议的选项
 
-- **每 sink 一个 owner 线程（C）**：与 ADR-0003 的"每组件一个工作线程"重复，线程数随 sink 增长，且关闭顺序需要额外屏障。
+- **每 sink 一个 owner 线程（C）**：与「每组件一个工作线程」重复，线程数随 sink 增长，且关闭顺序需要额外屏障。
 - **按线程分片（E）**：与轮转/按日的全局状态冲突，跨分片顺序丢失，收益不足以抵消语义破坏。
-- **每线程 SPSC + 参数序列化（B）**：等于重写 `Logger` 热路径（`std::format_string` 编译期检查、`Message` 的对象语义都要放弃），超出"核心能力移植"的范围；若将来要做，应作为独立 ADR。
-- **`<execution>` 重写异步**：会重开 ADR-0003，且引入一个标准库尚未实现的依赖。
+- **每线程 SPSC + 参数序列化（B）**：等于重写 `Logger` 热路径（`std::format_string` 编译期检查、`Message` 的对象语义都要放弃），超出"核心能力移植"的范围；若将来要做，应作为独立特性设计。
+- **`<execution>` 重写异步**：会重开异步组件的线程模型，且引入一个标准库尚未实现的依赖。
 
 ### 与既有规范的冲突
 
-- `CODING_STANDARDS.md:22` 写「不使用 contracts、execution 等尚未稳定的特性」。事实上 contracts 已由 P2900R14 进入 C++26，且本地 GCC 16 可编译 `contract_assert`；`<execution>` 的 sends/receivers 也已标准化，只是 libstdc++ 未实现。建议把这句话改成"暂不采用，理由：错误模型走异常 + `err_handler`，contract 违规处理策略未定；执行器选型会重开 ADR-0003"，避免用"尚未稳定"描述已定标准。
-- ADR-0003 的"异步不侵入 `Logger`"与本文建议 1 不冲突：锁在 `AnySink` 内部，`Logger` 的接口与扇出逻辑不变，异步路径也不会经过它两次。
+- `CODING_STANDARDS.md:22` 写「不使用 contracts、execution 等尚未稳定的特性」。事实上 contracts 已由 P2900R14 进入 C++26，且本地 GCC 16 可编译 `contract_assert`；`<execution>` 的 sends/receivers 也已标准化，只是 libstdc++ 未实现。建议把这句话改成"暂不采用，理由：错误模型走异常 + `err_handler`，contract 违规处理策略未定；执行器选型会重开异步组件的线程模型"，避免用"尚未稳定"描述已定标准。
+- 「异步不侵入 `Logger`」与本文建议 1 不冲突：锁在 `AnySink` 内部，`Logger` 的接口与扇出逻辑不变，异步路径也不会经过它两次。
 
 ## 参考链接清单
 

@@ -17,8 +17,7 @@ export enum class OverflowPolicy {
 // 队列交接的诊断快照：准入次数、实际唤醒次数、批次数与已投递条数。默认构建
 // （未开 YLOG_ASYNC_DIAGNOSTICS）恒为 0，热路径没有额外操作。
 //
-// 它是 `AsyncLogger::diagnostics()` 的公开返回类型，只服务诊断：字段随 ADR-0014
-// 的交接成本度量演进，不属于配置面，也不承诺跨版本布局稳定。
+// 它是 `AsyncLogger::diagnostics()` 的公开返回类型，只服务诊断：字段随交接成本度量
 export struct AsyncQueueStats {
     std::uint64_t admits{0};
     std::uint64_t wakeups{0};

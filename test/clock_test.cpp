@@ -1,4 +1,4 @@
-// 时钟模块（ADR-0017）的公开接口测试：只通过 Logger / AsyncLogger 的 clock
+// 时钟模块的公开接口测试：只通过 Logger / AsyncLogger 的 clock
 // （ClockSpec）配置观察三种时钟的行为，不触碰 ylog::detail 的内部接缝。
 
 #include <gtest/gtest.h>
@@ -53,7 +53,7 @@ auto system_epoch_seconds() -> std::int64_t {
 
 TEST(ClockTest, MessageExposesTimestampThroughPublicInterface) {
     // 消费方 TU 直接调用 timestamp()：实现必须在库内可链接，不能依赖导出内联体
-    // 对非导出 resolve() 的引用（ADR-0017）。
+    // 对非导出 resolve() 的引用。
     auto expected = std::chrono::system_clock::now();
     auto message = ylog::Message(ylog::Level::Info, "clock", {}, "msg", expected);
 

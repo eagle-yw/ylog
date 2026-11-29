@@ -21,7 +21,7 @@ void demo_levels() {
     logger.error({}, "error {}", 5);
     logger.critical({}, "critical {}", 6);
 
-    // 自由函数作用于默认 logger：它是 Registry 中名为 default 的常驻槽位（ADR-0010），
+    // 自由函数作用于默认 logger：它是 Registry 中名为 default 的常驻槽位，
     // 因此这与 Registry::set_level("default", …) 是同一件事。
     ylog::set_level(ylog::Level::Debug);
     ylog::debug({}, "free function, value = {}", 42);

@@ -17,7 +17,7 @@ namespace detail {
 // 派生类只保留差异部分（同步直写 / 异步入队），公开继承让这些成员直接长在派生类上。
 //
 // 单独占一个分区，:async 因此不必为拿它而 import :logger；ylog 模块的公开面不
-// export 本分区，调用方看得见这些成员却无法命名基类。取舍见 ADR-0008。
+// export 本分区，调用方看得见这些成员却无法命名基类。
 template <typename Derived>
 class LoggerBase {
 public:

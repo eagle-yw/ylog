@@ -56,13 +56,13 @@ sequenceDiagram
 ## 2. 异步日志：入队
 
 `AsyncLogger::log` 把文本用 `std::format_to` 写进线程局部的 staging `OwnedMessage`，
-接上只带元信息的 `Message` header，再与队列槽位互换文本缓冲（ADR-0015）。生产者不等待
+接上只带元信息的 `Message` header，再与队列槽位互换文本缓冲。生产者不等待
 sink 落盘。
 
 - staging 是线程局部的：同一线程重入 `log()`（formatter 或 `err_handler` 里再记一条）
   会覆盖它，与同步路径 payload 缓冲的约束一致。
 - 时间戳由 logger 创建期选定的时钟给出（默认 TSC）；`Message` 只存 `Timestamp`，
-  `timestamp()` 首次读取时才换算并缓存（ADR-0017）。异步路径因此把 TSC 换算留给
+  `timestamp()` 首次读取时才换算并缓存。异步路径因此把 TSC 换算留给
   工作线程，System / User 时钟则已经是墙钟。
 
 ```mermaid
@@ -127,13 +127,13 @@ sequenceDiagram
 
 关键点：
 
-- 队列是有界无锁环（ADR-0014）：入队/出队各自 CAS 一个单调递增的位置计数器，位置本身
+- 队列是有界无锁环：入队/出队各自 CAS 一个单调递增的位置计数器，位置本身
   就是消息序号；入队快路径不取任何互斥量，屏障锁只在「每批一次」「每次 flush」
   「满队列等待」「停机」时出现。
 - 队列中只有消息，flush 请求不占槽位，长度严格受 `queue_capacity` 约束。内存有两笔账：
   **槽位**约 `queue_capacity × (sizeof(Cell) + 2 × SSO + 保留文本容量)`（`Cell` 约
-  224 B，保留上限 512 B），**批次与 staging** 约 `max_batch + 生产者数` 份同量级缓冲
-  （ADR-0014 / ADR-0015）。默认配置下合计约 4–5 MB。超过 512 B 的长消息投递后收缩，
+  224 B，保留上限 512 B），**批次与 staging** 约 `max_batch + 生产者数` 份同量级缓冲。
+  默认配置下合计约 4–5 MB。超过 512 B 的长消息投递后收缩，
   但积压期间仍按真实文本占用内存。
 - `Block` 的生产者等待空位时也会被停止请求唤醒，转为 `rejected`，避免排空期间永远等不到
   空位。
@@ -143,7 +143,7 @@ sequenceDiagram
 ## 3. 异步日志：工作线程投递
 
 工作线程每轮只做一次调度判定：该投递、该落盘、还是该退出。屏障锁内只结算水位与边界，
-取批、sink I/O 与上报都在锁外（无锁环，ADR-0014）。
+取批、sink I/O 与上报都在锁外（无锁环）。
 
 ```mermaid
 sequenceDiagram

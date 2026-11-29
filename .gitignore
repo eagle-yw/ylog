@@ -13,5 +13,5 @@ __pycache__
 # 基准程序的工作目录（bench_throughput / bench_async 等写出）
 bench_logs
 
-# 本地的规格草稿：结论长期记录在 docs/adr/，代码与 ADR 都不引用这里
+# 本地的规格草稿，不纳入版本控制
 specs

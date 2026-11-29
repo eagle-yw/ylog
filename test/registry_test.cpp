@@ -29,7 +29,7 @@ TEST(RegistryTest, DefaultLoggerIsRegistrySlot) {
     auto& registry = ylog::Registry::instance();
     auto& logger = ylog::default_logger();
 
-    // 默认 logger 与 create("default") 是同一个实例，没有第二份同名实现（ADR-0010）。
+    // 默认 logger 与 create("default") 是同一个实例，没有第二份同名实现。
     EXPECT_EQ(&logger, &registry.create("default"));
     EXPECT_EQ(&logger, registry.get("default"));
     EXPECT_EQ(logger.name(), ylog::default_logger_name);
@@ -38,7 +38,7 @@ TEST(RegistryTest, DefaultLoggerIsRegistrySlot) {
 TEST(RegistryTest, DefaultSlotOwnsItsSinkSet) {
     auto& registry = ylog::Registry::instance();
 
-    // 初始集合由 Registry 在创建期给定：恰好一个 StdoutSink（ADR-0011）。
+    // 初始集合由 Registry 在创建期给定：恰好一个 StdoutSink。
     EXPECT_EQ(ylog::default_logger().sink_count(), 1u);
 
     // 保留名的集合不接受外部指定：给了 sink 就报错，而不是静默丢弃。

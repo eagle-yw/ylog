@@ -58,7 +58,7 @@
         {
             "name": "gcc16-diag",
             "displayName": "GCC 16.2.1 (基准 + 异步诊断计数)",
-            "description": "在 gcc16-bench 基础上打开 YLOG_ASYNC_DIAGNOSTICS：额外产出 QueueBarrier 的交接计数与耗时（诊断判据见 ADR-0014）。诊断计数会让数字变慢，不能用来做吞吐验收",
+            "description": "在 gcc16-bench 基础上打开 YLOG_ASYNC_DIAGNOSTICS：额外产出 QueueBarrier 的交接计数与耗时。诊断计数会让数字变慢，不能用来做吞吐验收",
             "inherits": "gcc16-bench",
             "binaryDir": "${sourceDir}/out/build/${presetName}",
             "cacheVariables": {

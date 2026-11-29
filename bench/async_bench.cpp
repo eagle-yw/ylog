@@ -18,7 +18,7 @@
 // 时钟读取，读数因此略高于真实入队耗时，适合做改动前后对比而不是绝对值。
 //
 // 队列交接计数（YLOG_ASYNC_DIAGNOSTICS=ON 时有效）随结果一起打印：准入次数、
-// 实际唤醒次数、批次数与平均批大小。诊断字段的含义见 ADR-0014。
+// 实际唤醒次数、批次数与平均批大小。
 
 import std;
 import ylog;
@@ -28,7 +28,7 @@ namespace {
 
 constexpr auto bench_directory = "bench_logs";
 // 队列容量上限：无锁环按槽位预留内存（单槽约 224 字节），65536 约 14 MB。
-// 再大就会变成几百 MB 的常驻内存，基准里没有必要（见 ADR-0014）。
+// 再大就会变成几百 MB 的常驻内存，基准里没有必要。
 constexpr auto max_queue_capacity = std::size_t{64 * 1024};
 constexpr auto latency_stride = std::size_t{64};
 

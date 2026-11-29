@@ -131,16 +131,16 @@ auto reflected(const T& object) -> Reflected<T> {
 
 // 日志消息：一次记录的元信息与已格式化文本的结合体，是格式化与输出之间的传递单位。
 //
-// 非拥有视图（ADR-0012）：logger_name 指向 logger 的常驻名字；formatted 的存储由
+// 非拥有视图：logger_name 指向 logger 的常驻名字；formatted 的存储由
 // 调用方保证——同步路径是本次 write 期间的 payload 缓冲，异步路径是队列里的
 // OwnedMessage 文本。同步路径因此不必为文本分配，异步投递用 with_text() 接回视图。
 //
 // timestamp 与 thread_id 在构造点捕获：异步投递报告的是生产者线程与产生时刻。
 // timestamp 在构造点取一次：默认构造只记录原始 TSC，读取 timestamp() 时才换算成
-// 墙钟；logger 传入的 Timestamp 可能已经带墙钟（System / User 时钟，ADR-0017）。
+// 墙钟；logger 传入的 Timestamp 可能已经带墙钟（System / User 时钟）。
 export class Message {
 public:
-    // 时钟模块给出的时间戳（ADR-0017）：TSC 形态只存原始计数，墙钟形态直接存值。
+    // 时钟模块给出的时间戳：TSC 形态只存原始计数，墙钟形态直接存值。
     // 真正的换算发生在读取 timestamp() 的线程（同步路径同线程，异步路径是 worker）。
     Message(Level level,
             std::string_view logger_name,
@@ -198,7 +198,7 @@ private:
     std::string_view logger_name_;
     SourceLocation location_;
     std::string_view formatted_;
-    // 原始 TSC 或已经换算好的墙钟，由时钟模块决定（ADR-0017）。
+    // 原始 TSC 或已经换算好的墙钟，由时钟模块决定。
     Timestamp timestamp_;
     // 首次 timestamp() 的换算结果；只用于避免同一消息被多个 sink / 字段重复换算。
     mutable std::optional<std::chrono::system_clock::time_point> resolved_timestamp_;

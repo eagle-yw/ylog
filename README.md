@@ -3,7 +3,7 @@
 C++26 模块化日志库：`Logger` / `AsyncLogger` / `Registry`，pattern formatter，
 stdout / 任意 ostream / 文件 / 大小轮转 / 按日 / 回调 / 环形缓冲 sink，以及丢弃全部输出的
 `NullSink`；颜色按 sink 的 `ColorMode` 配置，只上在 pattern 的 `%^`/`%$` 区间上。
-设计取舍见 `docs/adr/`，术语见 `GLOSSARY.md`。
+术语见 `GLOSSARY.md`。
 
 ## 在自己项目里使用
 
@@ -45,8 +45,8 @@ import std;
 import ylog;
 
 int main() {
-    // 自由函数作用于默认 logger：Registry 中名为 default 的常驻槽位（ADR-0010），
-    // 它自带一个 StdoutSink（ADR-0011）。
+    // 自由函数作用于默认 logger：Registry 中名为 default 的常驻槽位，
+    // 它自带一个 StdoutSink。
     ylog::info({}, "no logger object needed");
 
     // 自己建 logger 时，sink 集合在创建期一次给定，之后只可逐 sink 改 pattern。

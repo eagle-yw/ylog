@@ -7,7 +7,7 @@ import :detail.errors;
 namespace ylog {
 
 // 环形缓冲的读句柄，与被写的 sink 分开：AnySink 不暴露底层 sink，读者因此拿到的是
-// 这个独立的 store（ADR-0009）。写入方是 logger 的投递线程，读取方可以在任意线程，
+// 这个独立的 store。写入方是 logger 的投递线程，读取方可以在任意线程，
 // 所以它自带互斥量——这是 sink 家族里唯一的锁。
 export class RingBufferStore {
 public:

@@ -10,7 +10,7 @@ import :detail.errors;
 
 namespace ylog {
 
-// 一次时间戳捕获（ADR-0017）。两种形态互斥：
+// 一次时间戳捕获。两种形态互斥：
 // - 带原始 TSC：读取时再换算成墙钟；
 // - 带墙钟：System / User 时钟，或 TSC 不可用时的回退。
 // 形态判断只经 is_tsc()，构造只经 from_tsc() / from_wall_clock()；外部不要直接
@@ -35,7 +35,7 @@ export struct Timestamp {
 
 // 把一次捕获换算成墙钟。公开声明在这里、定义在模块内部的 ylog:clock：
 // Message::timestamp() 是导出内联函数，只能引用可达的导出名字，不能直接调用
-// 非导出分区里的实现（ADR-0017）。
+// 非导出分区里的实现。
 export auto resolve(Timestamp timestamp) noexcept -> std::chrono::system_clock::time_point;
 
 // 内置时钟类型。日志组件按此选择时钟源，见 `LoggerConfig::clock`（`ClockSpec`）。

@@ -37,8 +37,8 @@ option(YLOG_BUILD_NOEXC_TESTS "额外构建无异常变体与自检（YLOG_NO_EX
 option(YLOG_BUILD_BENCH "构建基准程序（bench/，需 Release）" OFF)
 
 # 队列交接诊断计数：默认关闭，关闭后热路径不产生任何额外操作。打开后每条准入与
-# 每次唤醒各多一次 relaxed 原子加，用于给交接成本改进提供可重复的判据
-# （见 ADR-0014）。它不构成稳定接口。
+# 每次唤醒各多一次 relaxed 原子加，用于给交接成本改进提供可重复的判据。
+# 它不构成稳定接口。
 option(YLOG_ASYNC_DIAGNOSTICS "统计 AsyncLogger 队列交接次数（诊断用途）" OFF)
 if(YLOG_ASYNC_DIAGNOSTICS)
     add_compile_definitions(YLOG_ASYNC_DIAGNOSTICS)

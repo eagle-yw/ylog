@@ -45,7 +45,7 @@
 
 `include/spdlog/common.h` 中还有同族的 `SPDLOG_TRY` / `SPDLOG_THROW` / `SPDLOG_CATCH_STD`；不同版本的 `SPDLOG_THROW` 在 `abort()` 前是否打印 `spdlog fatal error:` 略有差异，但共同点是**不调用 `throw`**。来源：<https://raw.githubusercontent.com/gabime/spdlog/v1.x/include/spdlog/common.h>
 
-要点：spdlog 与 Ylog ADR 0005 的分层决策几乎一致；差异在于 spdlog 把异常语法全部收进宏，且默认限流是「每 logger 每分钟一条」，Ylog 是「每 sink 每秒一条」。
+要点：spdlog 与 Ylog 的错误分层决策几乎一致；差异在于 spdlog 把异常语法全部收进宏，且默认限流是「每 logger 每分钟一条」，Ylog 是「每 sink 每秒一条」。
 
 ### 2. fmt：宏包装 + 编译器自动探测
 
@@ -183,13 +183,13 @@ WG21 P0323R10 的设计动机原文：
 
 | 方案 | 与现有规范的关系 | 与主流实践的关系 | 改动面 |
 |------|----------------|----------------|--------|
-| A 集中 partition + 函数模板 `if constexpr` | 完全兼容 `CODING_STANDARDS.md` 与 ADR 0005 | 对应 spdlog/fmt/nlohmann 的集中化思路，但用模板代替宏包装语法 | 新增 1 个 partition，改 2 个 sink，CMake 加 1 行 |
+| A 集中 partition + 函数模板 `if constexpr` | 完全兼容 `CODING_STANDARDS.md` 与现有错误模型 | 对应 spdlog/fmt/nlohmann 的集中化思路，但用模板代替宏包装语法 | 新增 1 个 partition，改 2 个 sink，CMake 加 1 行 |
 | B CMake `configure_file` 生成配置常量 | 同上 | 对应 fmt 的「可配置开关」，源码零 `#ifdef` | 新增 CMake 模板与生成步骤 |
-| C `std::expected` 工厂 | **冲突**：`CODING_STANDARDS.md:14-16` 要求配置期抛异常，ADR 0005 第 5 行同义 | 对应 Google 承认的工厂替代方案与 P0323 的设计目标 | 改公开 API、改 ADR/规范、重写 `test/unit_test.cpp` 中多处 `EXPECT_THROW`（如 173、420、528、538、630、897、900 行） |
+| C `std::expected` 工厂 | **冲突**：`CODING_STANDARDS.md:14-16` 要求配置期抛异常，热路径错误契约同义 | 对应 Google 承认的工厂替代方案与 P0323 的设计目标 | 改公开 API、改规范、重写 `test/unit_test.cpp` 中多处 `EXPECT_THROW`（如 173、420、528、538、630、897、900 行） |
 
 本地已验证：GCC 16.2.1 与 Clang 23.1.5 在 `-fno-exceptions` 下，普通函数里 `if constexpr(false)` 分支中的 `throw`/`try` 仍报编译错误；但**由模板参数控制**的丢弃分支可以通过。因此方案 A 的模板化收口在这两个编译器上可行，且比宏方案更易读、无宏污染。
 
-推荐顺序：**A 优先**（改动最小、与现有 ADR 一致），若明确要求源码零 `#ifdef` 再叠加 B；C 只有在决定把「配置期抛异常」这条规范整体反转时才做，不应为了消除宏而顺带做 C。
+推荐顺序：**A 优先**（改动最小、与现有错误模型一致），若明确要求源码零 `#ifdef` 再叠加 B；C 只有在决定把「配置期抛异常」这条规范整体反转时才做，不应为了消除宏而顺带做 C。
 
 ## 参考链接清单
 

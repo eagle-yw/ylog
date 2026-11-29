@@ -3,7 +3,7 @@
 // :sink.file.rotating 能用它，模块外既看不见也命名不了（同 :async.queue）。
 //
 // 这里只放「一个追加/截断的二进制输出流怎么活」与「失败怎么报」；轮转触发条件、
-// 文件命名与保留策略留在各自 sink，见 ADR-0005。
+// 文件命名与保留策略留在各自 sink。
 module ylog:sink.file.lifecycle;
 
 import std;

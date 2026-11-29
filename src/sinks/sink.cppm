@@ -139,7 +139,7 @@ public:
         }
         {
             std::lock_guard lock(output_mutex_);
-            // 上色在这里：formatter 只交出区间，sink 只收一行字符串（ADR-0009）。
+            // 上色在这里：formatter 只交出区间，sink 只收一行字符串。
             if (model_->color_mode() != ColorMode::Never) {
                 detail::apply_color(scratch, message.level(), range);
             }
@@ -214,7 +214,7 @@ namespace detail {
 
 // sink 扇出集合：Logger 与 AsyncLogger 共用。
 //
-// 两级锁与 formatter 归属都在 AnySink 里（见 ADR-0004），这里只负责「按顺序对每个
+// 两级锁与 formatter 归属都在 AnySink 里，这里只负责「按顺序对每个
 // sink 做一次动作」。同步路径让异常照常外传；异步路径用带回调的重载把失败收敛成上报。
 //
 // 存储是两个等长向量：sinks_ 必须是 AnySink 的连续数组（sinks() 把它直接交出去），

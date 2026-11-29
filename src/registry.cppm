@@ -13,7 +13,7 @@ namespace ylog {
 
 // 全局 logger 注册表。同步 Logger 与异步 AsyncLogger 共用一个命名空间。
 //
-// 命名规则（设计记录见 docs/adr/0007-registry-namespace-and-ownership.md）：
+// 命名规则：
 // - 一个名字只能属于一个组件；
 // - create() 对同名同步 logger 幂等（返回既有实例，忽略新给的配置），撞上异步组件抛；
 // - create_async() 撞上任何已用名字都抛；
@@ -21,7 +21,7 @@ namespace ylog {
 // - default 是保留名：从进程开始就属于同步 Logger，与槽位是否已经懒创建无关，
 //   create_async("default", …) 无条件抛（见 private 的 DefaultSlot）。
 //
-// sink 集合在创建期定型（ADR-0011）：create 收完整的 LoggerConfig，之后只可逐 sink
+// sink 集合在创建期定型：create 收完整的 LoggerConfig，之后只可逐 sink
 // 改 pattern。集合为空合法，语义是丢弃。
 //
 // 所有权：Registry 是唯一持有者。drop()/drop_all() 先摘除、再在锁外析构，所以异步
@@ -33,8 +33,8 @@ namespace ylog {
 // Registry 保护名称表，不保护借用对象的存活期。
 //
 // 默认 logger 的保留名：保留在创建之前就生效，槽位本身懒创建——首次 default_logger() /
-// create("default") 才构造，初始 Sink Set 恰好一个 StdoutSink（ADR-0011）；槽位常驻，不可
-// 摘除（ADR-0010）。这三件事由 private 的 DefaultSlot 独家持有，create / create_async /
+// create("default") 才构造，初始 Sink Set 恰好一个 StdoutSink；槽位常驻，不可
+// 摘除。这三件事由 private 的 DefaultSlot 独家持有，create / create_async /
 // drop / drop_all 都经它判定，不各自写一份字符串比较。
 export inline constexpr std::string_view default_logger_name = "default";
 
@@ -240,7 +240,7 @@ private:
             return name == default_logger_name;
         }
 
-        // 懒创建：调用方持锁。已存在则返回既有实例；不存在则按 ADR-0011 定型 sink 集合
+        // 懒创建：调用方持锁。已存在则返回既有实例；不存在则定型 sink 集合
         // 后插入，不预占空条目。
         static auto obtain(Table& entries) -> Logger& {
             auto it = entries.find(std::string(default_logger_name));

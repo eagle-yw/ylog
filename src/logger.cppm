@@ -11,7 +11,7 @@ namespace ylog {
 
 namespace detail {
 
-// 同步路径的 payload 暂存：格式化结果直接写进它，Message 只持视图（ADR-0012），
+// 同步路径的 payload 暂存：格式化结果直接写进它，Message 只持视图，
 // 因此预热后每条消息不再为文本分配。
 //
 // 必须与 :sink 的 scratch_buffer 分开：AnySink 在自己的 scratch 里格式化整行，
@@ -66,7 +66,7 @@ public:
         // 只格式化一次：format_to 直接追加进已清空的缓冲，复用它的容量。
         // 曾用 format_to_n + resize_and_overwrite 的快速路径，但该回调不允许抛异常
         // （用户 formatter 可以抛），且缓冲不足时会第二次调用 formatter——两次长度
-        // 不一致会被静默截断。correctness 优先，性能取舍记录在 ADR-0012。
+        // 不一致会被静默截断。correctness 优先。
         auto& payload = detail::payload_buffer();
         payload.clear();
         std::format_to(std::back_inserter(payload), format, std::forward<Args>(args)...);

@@ -14,8 +14,8 @@ namespace ylog {
 
 namespace detail {
 
-// 生产者的文本 staging：跨调用保留容量，format_to 直接追加，入队时与槽位互换
-// （ADR-0015）。与同步路径的 payload_buffer 一样，不支持同一线程重入 log()。
+// 生产者的文本 staging：跨调用保留容量，format_to 直接追加，入队时与槽位互换。
+// 与同步路径的 payload_buffer 一样，不支持同一线程重入 log()。
 auto staging_message() -> OwnedMessage& {
     thread_local OwnedMessage message;
     return message;
@@ -56,7 +56,7 @@ auto notify_lost(const Admission& admitted, const ErrorHandler& handler) -> void
 
 // 默认 handler 的公开工厂：`AsyncLoggerConfig` 的默认值出现在导出类型的声明面上，
 // 那里不能写 detail 限定名，所以把构造收进这个公开函数。实体在 `detail::errors`，
-// 与各 sink 配置结构体的默认值共用同一份实现（ADR-0009）。
+// 与各 sink 配置结构体的默认值共用同一份实现。
 export auto default_error_handler() -> ErrorHandler {
     return ylog_detail_errors::make_default_err_handler();
 }
@@ -66,9 +66,9 @@ export auto default_error_handler() -> ErrorHandler {
 export struct AsyncLoggerConfig {
     std::string name{};  // Registry 创建时按名覆盖
     Level level = Level::Info;
-    // 队列容量。既是严格上界，也是**预留内存**：无锁环的槽位一次成型（ADR-0014），
+    // 队列容量。既是严格上界，也是**预留内存**：无锁环的槽位一次成型，
     // 槽位本身 264 字节（`sizeof(detail::Cell)`，内部含一份 OwnedMessage）；文本缓冲
-    // 另有上限 512 B（ADR-0015），合计约
+    // 另有上限 512 B，合计约
     // queue_capacity × (sizeof(Cell) + 保留容量 + 2 × SSO) + max_batch 份批次缓冲，
     // 默认 8192 约 6.5 MB（改 Message / OwnedMessage 的字段后这个数字要同步复核）。
     std::size_t queue_capacity = 8192;
@@ -92,7 +92,7 @@ export struct AsyncLoggerConfig {
 // set_pattern 逐 sink 加 formatter 锁，可与 worker 的遍历并存。
 // err_handler 在 worker 线程（sink 失败）与调用线程（丢弃/停止）上同步调用，多个生产者
 // 也可能同时触发同一 handler，因此实现必须自身线程安全。worker 上的 handler 不得重入
-// 本组件的 log()/flush()/stop()，否则等的是自己。见 ADR-0003。
+// 本组件的 log()/flush()/stop()，否则等的是自己。
 export class AsyncLogger : public detail::LoggerBase<AsyncLogger> {
 public:
     explicit AsyncLogger(AsyncLoggerConfig config)
@@ -131,7 +131,7 @@ public:
     // 「请求已登记」，不属于稳定接口，生产代码不应依赖。
     auto pending_flush_requests() const -> std::size_t { return queue_.pending_requests(); }
 
-    // 诊断接口：队列交接计数快照。字段只服务交接成本的度量（ADR-0014），
+    // 诊断接口：队列交接计数快照。字段只服务交接成本的度量，
     // 生产代码不应把它当作配置或稳定布局的接口。
     auto diagnostics() const -> AsyncQueueStats { return queue_.diagnostics(); }
 
@@ -171,8 +171,8 @@ public:
             return;
         }
         // 文本直接写进线程局部的 staging 缓冲（容量跨次复用），不再由 std::format
-        // 返回新字符串。入队成功时 staging 与槽位互换，拿回可复用的旧缓冲
-        // （ADR-0015）；文本必须被拥有，Message 只是视图（ADR-0012）。
+        // 返回新字符串。入队成功时 staging 与槽位互换，拿回可复用的旧缓冲；
+        // 文本必须被拥有，Message 只是视图。
         // staging 是线程局部的：同一线程重入 log()（例如 formatter 或 err_handler 里
         // 再记一条）会覆盖它，与同步路径 payload_buffer 的重入约束一致。
         auto& staged = detail::staging_message();
@@ -226,7 +226,7 @@ private:
 
     // 工作线程：整批认领、逐条投递，再由下一次 next_work 在锁内结算进度。
     // 批次条目一次分配、跨批保留：认领时与槽位互换缓冲，投递后只按上限收缩，
-    // 不销毁条目（ADR-0015）。投递与落盘都在队列锁外。
+    // 不销毁条目；投递与落盘都在队列锁外。
     auto run() -> void {
         auto batch = std::array<detail::OwnedMessage, detail::QueueBarrier::max_batch>{};
         for (;;) {

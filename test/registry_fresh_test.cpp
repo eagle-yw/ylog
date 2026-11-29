@@ -20,7 +20,7 @@ TEST(RegistryFreshTest, ReservedNameHoldsBeforeLazyCreation) {
     EXPECT_FALSE(registry.contains("default"));
     EXPECT_EQ(registry.get_async("default"), nullptr);
 
-    // 随后懒创建按 ADR-0011 定型：恰好一个 StdoutSink，且与 default_logger() 同一实例。
+    // 随后懒创建定型：恰好一个 StdoutSink，且与 default_logger() 同一实例。
     EXPECT_EQ(&registry.create("default"), &ylog::default_logger());
     EXPECT_EQ(ylog::default_logger().sink_count(), 1u);
 

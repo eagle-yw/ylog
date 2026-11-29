@@ -14,12 +14,12 @@ Mermaid，GitHub 可直接渲染。
 | 决策 | 含义 | 依据 |
 | --- | --- | --- |
 | 单一模块入口 | 调用方只 `import ylog;`，内部按 partition 拆分 | [ylog.cppm](../../src/ylog.cppm) |
-| Sink 是唯一输出接缝 | `Sink` concept 只要求 `write(std::string_view)`；格式化由 `AnySink` 持有的 formatter 完成 | [ADR-0009](../adr/0009-universal-sinks-and-stdout-color.md) |
-| sink 集合创建期定型 | 构造后不可增删，只能逐 sink 改 pattern / formatter；空集合合法，语义是丢弃 | [ADR-0011](../adr/0011-sink-set-fixed-at-construction.md) |
-| `Message` 是非拥有视图 | 同步路径借用 thread_local payload；异步路径由队列中的 `OwnedMessage` 拥有文本 | [ADR-0012](../adr/0012-message-as-view-and-owned-async-message.md) |
-| 异步是独立组件 | `AsyncLogger` 不实现 `Sink`，每个实例独占一个工作线程与有界队列 | [ADR-0003](../adr/0003-async-as-separate-component.md) |
-| Registry 是唯一持有者 | `create`/`create_async` 只返回引用；`drop` 先摘除再在锁外析构 | [ADR-0007](../adr/0007-registry-namespace-and-ownership.md) |
-| 默认 logger 是 Registry 槽位 | `default` 保留、懒创建、常驻；初始集合恰好一个 `StdoutSink` | [ADR-0010](../adr/0010-default-logger-in-registry.md) |
+| Sink 是唯一输出接缝 | `Sink` concept 只要求 `write(std::string_view)`；格式化由 `AnySink` 持有的 formatter 完成 | [sink.cppm](../../src/sinks/sink.cppm) |
+| sink 集合创建期定型 | 构造后不可增删，只能逐 sink 改 pattern / formatter；空集合合法，语义是丢弃 | [registry.cppm](../../src/registry.cppm) |
+| `Message` 是非拥有视图 | 同步路径借用 thread_local payload；异步路径由队列中的 `OwnedMessage` 拥有文本 | [message.cppm](../../src/message.cppm) |
+| 异步是独立组件 | `AsyncLogger` 不实现 `Sink`，每个实例独占一个工作线程与有界队列 | [async.cppm](../../src/async.cppm) |
+| Registry 是唯一持有者 | `create`/`create_async` 只返回引用；`drop` 先摘除再在锁外析构 | [registry.cppm](../../src/registry.cppm) |
+| 默认 logger 是 Registry 槽位 | `default` 保留、懒创建、常驻；初始集合恰好一个 `StdoutSink` | [registry.cppm](../../src/registry.cppm) |
 
 ## 2. 分层架构
 
@@ -266,7 +266,7 @@ flowchart LR
 2. **`Message` 只在投递期间有效**：同步路径活到 `SinkSet::write` 返回，异步路径活到
    `OwnedMessage` 析构。没有 API 返回或保存 `Message`。
 3. **异步文本缓冲互换**：staging、槽位与批次条目用 `std::string::swap` 传递文本缓冲，
-   任何一方都不销毁容量（ADR-0015）；丢弃/覆盖时用 `take_text()` 移出，不再复制。
+   任何一方都不销毁容量；丢弃/覆盖时用 `take_text()` 移出，不再复制。
 4. **flush 屏障按序号结算**：`flush()` 是处理屏障——返回时，调用前已入队的消息都已交给
    sink（排队期间被覆盖或丢弃的除外），且各 sink 的 `flush` 已被调用；它不保证 sink 写入
    成功，也不保证持久化；`stop()` 不隐式 flush。
@@ -288,15 +288,3 @@ flowchart LR
 | 自定义颜色行为 | sink 提供可选 `color_mode()`，由 `AnySink` 执行上色 | 返回 `Never` 的 sink 永不着色 |
 | 错误处理 | 各配置结构的 `err_handler` | 入参是借用视图；回调内不得重入同一组件的 `log()` / `flush()` / `stop()` |
 
-## 8. 相关 ADR
-
-- [0001 不兼容 spdlog API](../adr/0001-no-spdlog-api-compatibility.md)
-- [0003 异步作为独立组件](../adr/0003-async-as-separate-component.md)
-- [0004 自定义 pattern flag 接缝](../adr/0004-pattern-flag-seam.md)
-- [0005 文件轮转与按日 sink 语义](../adr/0005-file-rotation-and-daily-sink.md)
-- [0007 Registry 的命名空间与所有权](../adr/0007-registry-namespace-and-ownership.md)
-- [0008 共享日志基座放在实现分区](../adr/0008-shared-logger-base.md)
-- [0009 通用 sink 家族与 stdout 颜色](../adr/0009-universal-sinks-and-stdout-color.md)
-- [0010 default logger 归 Registry 持有](../adr/0010-default-logger-in-registry.md)
-- [0011 sink 集合在创建期定型](../adr/0011-sink-set-fixed-at-construction.md)
-- [0012 Message 是非拥有视图](../adr/0012-message-as-view-and-owned-async-message.md)

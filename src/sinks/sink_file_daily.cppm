@@ -48,7 +48,7 @@ inline auto next_midnight(std::chrono::system_clock::time_point now)
 
 }  // namespace detail
 
-// 默认取时工厂：导出类型的默认成员初始化器不能写 detail 限定名（ADR-0009），
+// 默认取时工厂：导出类型的默认成员初始化器不能写 detail 限定名，
 // 与 `default_error_handler()` 同一模式——把 detail 名字收进公开函数体里。
 export auto default_daily_clock() -> std::function<std::chrono::system_clock::time_point()> {
     return ylog::detail::now;
