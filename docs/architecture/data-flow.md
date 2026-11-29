@@ -457,5 +457,5 @@ stateDiagram-v2
 | `formatted` | thread_local `payload_buffer()` | `OwnedMessage::text_` |
 | `logger_name` | `BasicLogger::name_`（常驻） | 同一份常驻名字 |
 | `timestamp` | `Message` 构造点 | 生产者构造 header 时 |
-| `thread_id` | `Message` 构造点 | 生产者构造 header 时（`with_text()` 不重新捕获） |
+| `thread_id` | `Message` 构造点 | 生产者构造 header 时（`OwnedMessage::view()` 不重新捕获） |
 | `location` | 调用点 `SourceLocation` | 同左 |

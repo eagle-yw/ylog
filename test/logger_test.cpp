@@ -31,6 +31,24 @@ TEST(LoggerTest, SharedBaseIsNameableThroughPublicImport) {
     });
 }
 
+namespace {
+
+// 依赖上下文的探测：非模板的 requires-expression 在成员不存在时是硬错误。
+template <typename T>
+concept HasOwnerRebase = requires(const T& message,
+                                  std::string_view text,
+                                  ylog::SourceLocation location) {
+    message.with_text(text);
+    message.with_location(location);
+};
+
+}  // namespace
+
+TEST(MessageTest, OwnerRebaseIsNotPartOfPublicSurface) {
+    // with_text / with_location 只服务拥有型消息，已收进私有构造函数。
+    static_assert(!HasOwnerRebase<ylog::Message>);
+}
+
 TEST(LoggerTest, LevelNamesFromTable) {
     static_assert(ylog::level_name(ylog::Level::Trace) == "Trace");
     static_assert(ylog::level_name(ylog::Level::Debug) == "Debug");
