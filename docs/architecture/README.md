@@ -258,7 +258,9 @@ flowchart LR
     C["flush() 调用方"] -.->|"arm/await 屏障"| Q
 ```
 
-- 每个 `AsyncLogger` 独占一个 `std::jthread`，线程数随组件数增长。
+- 每个 `AsyncLogger` 独占一个 `std::jthread`，线程数随组件数增长。测试/诊断可把
+  `AsyncLoggerConfig::start_worker` 设为 false，用 `pump()` 在调用线程同步驱动，
+  队列、结算与 flush 语义不变。
 - 队列有界，容量与溢出策略在构造期固定。队列里只有消息，flush 不占槽位。
 - 生产者只做格式化（写入复用的 staging 缓冲）、swap 入队与锁外上报，不等待落盘。
 - 工作线程把整条循环交给 `QueueBarrier::run(deliver, flush_sinks)`：队列自己取批、结算，

@@ -9,6 +9,34 @@ import std;
 import ylog;
 import test_support;
 
+TEST(RegistryTest, FreshInstanceHoldsReservedNameBeforeLazyCreation) {
+    // 可构造的 Registry：不再需要独立进程来拿未受污染的命名表。
+    auto registry = ylog::Registry{};
+
+    // 新实例上槽位还没人用过，如实为 false。
+    EXPECT_FALSE(registry.contains("default"));
+
+    EXPECT_THROW(
+        registry.create_async(std::string(ylog::default_logger_name), ylog::AsyncLoggerConfig{}),
+        std::invalid_argument);
+
+    // 失败的注册不留下任何槽位：既没有异步组件，也没有被预占的同步条目。
+    EXPECT_FALSE(registry.contains("default"));
+    EXPECT_EQ(registry.get_async("default"), nullptr);
+
+    // 随后懒创建定型：恰好一个 StdoutSink，且 get 拿到的是同一实例。
+    EXPECT_THROW(
+        registry.create(ylog::LoggerConfig{.name = std::string(ylog::default_logger_name)}),
+        std::invalid_argument);
+    auto& logger = registry.default_logger();
+    EXPECT_EQ(registry.default_logger().sink_count(), 1u);
+    EXPECT_EQ(registry.get("default").get(), &logger);
+
+    // 常驻：不可摘除。
+    EXPECT_FALSE(registry.drop("default"));
+    EXPECT_TRUE(registry.contains("default"));
+}
+
 TEST(RegistryTest, CreateAndGet) {
     auto& registry = ylog::Registry::instance();
     auto logger = registry.create(ylog::LoggerConfig{.name = "test-app"});

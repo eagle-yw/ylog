@@ -129,6 +129,40 @@ TEST(RotatingFileSinkTest, ReportsEveryHotPathFailure) {
     EXPECT_EQ(reports, 2);
 }
 
+TEST(RotatingFileSinkTest, RenameFailureKeepsActiveFileAndAppends) {
+    auto root = temp_test_path("rotate-rename-failure");
+    std::filesystem::create_directories(root);
+    auto path = root / "app.log";
+    {
+        auto seed = std::ofstream(path, std::ios::binary);
+        seed << "seed\n";
+    }
+
+    // 备份目标是非空目录：remove 与 rename 都失败，活动文件必须留在原位。
+    auto backup = root / "app.1.log";
+    std::filesystem::create_directories(backup);
+    {
+        auto blocker = std::ofstream(backup / "blocker", std::ios::binary);
+        blocker << "x";
+    }
+
+    auto reports = 0;
+    auto config = ylog::RotatingFileConfig{};
+    config.filename = path.string();
+    config.max_size = 15;  // 5 + 11 > 15，写这一行前触发轮转
+    config.max_files = 1;
+    config.err_handler = [&reports](std::string_view) { ++reports; };
+
+    auto sink = ylog::RotatingFileSink(config);
+    sink.write("0123456789\n");
+    sink.flush();
+
+    EXPECT_GE(reports, 1) << "rename / remove 失败应经 err_handler 上报";
+    // 历史没有被截断：seed 仍在，新行追加。
+    EXPECT_EQ(read_all(path), "seed\n0123456789\n");
+    std::filesystem::remove_all(root);
+}
+
 TEST(RotatingFileSinkTest, DefaultErrorHandlerIsRateLimited) {
     if (!std::filesystem::exists("/dev/full")) {
         GTEST_SKIP() << "/dev/full is unavailable";

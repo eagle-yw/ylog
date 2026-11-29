@@ -78,6 +78,9 @@ export struct AsyncLoggerConfig {
     // ClockSpec 在构造时校验「User 必须带源」。
     ClockSpec clock{};
     std::vector<AnySink> sinks{};  // 默认空：零 sink 合法，语义是丢弃
+    // 测试/诊断接缝：false 时不启动工作线程，由 pump() 在调用线程同步驱动。
+    // 默认 true；同步模式不改变消息语义，只改变谁来消费队列。
+    bool start_worker = true;
 };
 
 // 异步日志组件：调用线程只做级别检查、Message 构造与入队，
@@ -98,8 +101,11 @@ public:
     explicit AsyncLogger(AsyncLoggerConfig config)
         : BasicLogger(std::move(config.name), config.level, std::move(config.sinks), config.clock),
           queue_(make_queue(config.queue_capacity, config.overflow_policy)),
-          err_handler_(std::move(config.err_handler)) {
-        worker_ = std::jthread([this] { run(); });
+          err_handler_(std::move(config.err_handler)),
+          worker_enabled_(config.start_worker) {
+        if (worker_enabled_) {
+            worker_ = std::jthread([this] { run(); });
+        }
     }
 
     AsyncLogger(const AsyncLogger&) = delete;
@@ -118,10 +124,23 @@ public:
     // 工作线程观察的是队列内的停止标志，因此不需要再经 jthread 的 stop_token 唤醒。
     auto stop() -> void {
         queue_.begin_stop();
+        if (!worker_enabled_) {
+            // 同步模式：停止标志置位后排空积压，结束时队列会记下 finished。
+            pump();
+            return;
+        }
         std::lock_guard lock(join_mutex_);
         if (worker_.joinable()) {
             worker_.join();
         }
+    }
+
+    // 测试/诊断接缝：在调用线程处理当前积压，空队列立即返回。
+    // start_worker == false 时用它替代工作线程；与 pending_flush_requests()、
+    // diagnostics() 同口径，不属于稳定接口。
+    auto pump() -> void {
+        queue_.drain([this](const Message& message) { write_to_sinks(message); },
+                     [this] { flush_sinks(); });
     }
 
     auto queue_capacity() const -> std::size_t { return queue_.capacity(); }
@@ -145,6 +164,12 @@ public:
     // 好处是队列里只有消息，长度严格受 capacity 约束，不随 flush 调用次数增长；
     // 并发 flush 各自等自己的目标，互不提前结清。
     auto flush() -> void {
+        // 同步模式没有工作线程：先把积压处理完，再直接落盘。
+        if (!worker_enabled_) {
+            pump();
+            flush_sinks();
+            return;
+        }
         // 屏障的登记、等待与「工作线程已退出」判定都在队列内部；调用方只提供
         // 工作线程不在时的落盘动作。
         queue_.flush([this] { flush_sinks(); });
@@ -222,6 +247,7 @@ private:
 
     detail::QueueBarrier queue_;
     ErrorHandler err_handler_;
+    bool worker_enabled_{true};
     std::mutex join_mutex_;
     std::jthread worker_;
 };

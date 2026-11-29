@@ -109,6 +109,45 @@ TEST(DailyFileSinkTest, ValidatesConfiguration) {
     EXPECT_THROW({ auto sink = ylog::DailyFileSink(no_clock); }, std::invalid_argument);
 }
 
+TEST(DailyFileSinkTest, ReopenFailureKeepsStateAndRetries) {
+    auto directory = temp_test_path("daily-reopen-failure");
+    std::filesystem::create_directories(directory);
+    auto now = std::make_shared<std::chrono::system_clock::time_point>(
+        local_time_point(2026, 11, 18, 10, 0, 0));
+
+    auto reports = 0;
+    auto config = ylog::DailyFileConfig{};
+    config.filename = (directory / "app.log").string();
+    config.max_files = 1;
+    config.clock = [now] { return *now; };
+    config.err_handler = [&reports](std::string_view) { ++reports; };
+
+    auto sink = ylog::DailyFileSink(config);
+    sink.write("day1\n");
+    sink.flush();
+
+    // 次日目标路径被非空目录占住：reopen 失败，状态不得提交。
+    *now = local_time_point(2026, 11, 19, 10, 0, 0);
+    auto blocked = directory / "app_2026-11-19.log";
+    std::filesystem::create_directories(blocked);
+    {
+        auto blocker = std::ofstream(blocked / "blocker", std::ios::binary);
+        blocker << "x";
+    }
+
+    sink.write("lost\n");
+    EXPECT_GE(reports, 1) << "reopen 失败应经 err_handler 上报";
+    EXPECT_EQ(read_all(directory / "app_2026-11-18.log"), "day1\n");
+
+    // 移除障碍后，同一时间点会再次尝试轮转并成功：证明上次失败没有提交状态。
+    std::filesystem::remove_all(blocked);
+    sink.write("day2\n");
+    sink.flush();
+    EXPECT_EQ(read_all(blocked), "day2\n");
+
+    std::filesystem::remove_all(directory);
+}
+
 TEST(DailyFileSinkTest, ReportsOpenFailureAtConfiguration) {
     auto directory = temp_test_path("daily-open-failure");
     // 用同名目录占住当天的文件路径，打开必然失败。

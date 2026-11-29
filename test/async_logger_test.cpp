@@ -1089,6 +1089,90 @@ struct OrderedGatedSink {
 
 }  // namespace
 
+// 同步泵：start_worker == false 时由调用线程驱动，溢出、边界冻结与 flush 顺序
+// 都是单线程断言，不再依赖 sleep 轮询。
+TEST(AsyncLoggerSyncPumpTest, PumpDeliversBacklogInOrderThenFlushes) {
+    auto state = std::make_shared<OrderedGatedSink::State>();
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "sync-pump-order",
+        .sinks = ylog::make_sinks(ylog::AnySink{OrderedGatedSink{state}, "%v"}),
+        .start_worker = false,
+    });
+
+    logger.info({}, "first");
+    logger.info({}, "second");
+    EXPECT_TRUE(OrderedGatedSink{state}.snapshot().empty()) << "没有工作线程时不应自动投递";
+
+    logger.flush();  // pump + 直接落盘
+    EXPECT_EQ(OrderedGatedSink{state}.snapshot(),
+              (std::vector<std::string>{"write:first\n", "write:second\n", "flush"}));
+}
+
+TEST(AsyncLoggerSyncPumpTest, OverrunOldestReportsEvictedText) {
+    auto reports = ErrorReports{std::make_shared<ErrorReports::State>()};
+    auto out = std::string{};
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "sync-pump-overrun",
+        .queue_capacity = 2,
+        .overflow_policy = ylog::OverflowPolicy::OverrunOldest,
+        .err_handler = reports.handler(),
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, "%v"}),
+        .start_worker = false,
+    });
+
+    logger.info({}, "a");
+    logger.info({}, "b");
+    logger.info({}, "c");  // 覆盖最旧的 a
+
+    auto lost = reports.snapshot();
+    ASSERT_EQ(lost.size(), 1u);
+    EXPECT_NE(lost[0].find("a"), std::string::npos);
+
+    logger.pump();
+    EXPECT_EQ(out, "b\nc\n");
+}
+
+TEST(AsyncLoggerSyncPumpTest, DiscardNewReportsRejectedText) {
+    auto reports = ErrorReports{std::make_shared<ErrorReports::State>()};
+    auto out = std::string{};
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "sync-pump-discard",
+        .queue_capacity = 2,
+        .overflow_policy = ylog::OverflowPolicy::DiscardNew,
+        .err_handler = reports.handler(),
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, "%v"}),
+        .start_worker = false,
+    });
+
+    logger.info({}, "a");
+    logger.info({}, "b");
+    logger.info({}, "c");  // 丢弃新来的 c
+
+    auto lost = reports.snapshot();
+    ASSERT_EQ(lost.size(), 1u);
+    EXPECT_NE(lost[0].find("c"), std::string::npos);
+
+    logger.pump();
+    EXPECT_EQ(out, "a\nb\n");
+}
+
+TEST(AsyncLoggerSyncPumpTest, FlushOnTargetIsFrozenWithoutWorker) {
+    auto state = std::make_shared<OrderedGatedSink::State>();
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "sync-pump-flush-on",
+        .sinks = ylog::make_sinks(ylog::AnySink{OrderedGatedSink{state}, "%v"}),
+        .start_worker = false,
+    });
+    logger.flush_on(ylog::Level::Error);
+
+    logger.error({}, "e");  // 触发 flush 阈值
+    logger.info({}, "i");   // 低于阈值，不能把目标推高
+
+    logger.pump();
+    EXPECT_EQ(OrderedGatedSink{state}.snapshot(),
+              (std::vector<std::string>{"write:e\n", "flush", "write:i\n"}));
+}
+
 // flush_on 的目标一旦登记就冻结：后续达标入队只能合并到下一轮，不能把它推高。
 // 否则 worker 每次检查都发现目标又远了，自动刷写会被无限延期。
 TEST(AsyncLoggerTest, FlushOnTargetIsFrozenWhileNewMessagesArrive) {

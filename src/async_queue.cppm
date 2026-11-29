@@ -215,6 +215,34 @@ public:
         }
     }
 
+    // 非阻塞泵：处理当前积压后立即返回，供 start_worker == false 的同步模式使用。
+    // 与 run 共用同一套取批、结算与 flush 回报逻辑；空队列不等待、不睡眠。
+    template <typename Deliver, typename Flush>
+    auto drain(Deliver&& deliver, Flush&& flush_sinks) -> void {
+        auto batch = std::array<OwnedMessage, max_batch>{};
+        for (;;) {
+            auto step = next_work_impl(batch, false);
+            if (!step) {
+                return;
+            }
+            switch (step->kind) {
+                case Work::Kind::deliver:
+                    for (auto index = std::size_t{0}; index < step->count; ++index) {
+                        deliver(batch[index].view());
+                        // 长消息不保留容量，避免内存随最大消息放大。
+                        batch[index].shrink_if_large();
+                    }
+                    break;
+                case Work::Kind::flush:
+                    flush_sinks();
+                    note_flushed(step->target);
+                    break;
+                case Work::Kind::finished:
+                    return;
+            }
+        }
+    }
+
     // 处理屏障：目标之内已结清则立即返回；工作线程已退出时由调用方自己落盘。
     // 「登记 → 等待 → 结算」的判定都在队列内部，调用方只提供 flush 动作。
     template <typename Flush>
@@ -294,6 +322,9 @@ private:
     // （投递结果在入口结算）；返回 finished 时停止完成已记账并唤醒所有等待者。
     // batch 一次分配、跨批保留：认领时与槽位互换缓冲，条目本身不销毁。
     auto next_work(std::array<OwnedMessage, max_batch>& batch) -> Work;
+    // wait_when_empty == false 时，空队列返回 nullopt 而不是等待。
+    auto next_work_impl(std::array<OwnedMessage, max_batch>& batch, bool wait_when_empty)
+        -> std::optional<Work>;
     auto note_flushed(std::size_t target) -> void;
 
     // 屏障：arm 决定这次 flush 等什么，await 等它结清。
@@ -643,6 +674,15 @@ inline auto QueueBarrier::admit(OwnedMessage& message, bool flush_on_arrival) ->
 
 inline auto QueueBarrier::next_work(std::array<OwnedMessage, max_batch>& batch) -> Work {
     for (;;) {
+        if (auto step = next_work_impl(batch, true)) {
+            return *step;
+        }
+    }
+}
+
+inline auto QueueBarrier::next_work_impl(std::array<OwnedMessage, max_batch>& batch,
+                                         bool wait_when_empty) -> std::optional<Work> {
+    for (;;) {
         // 结算上一批的投递结果，并取本批的条数上限：屏障锁每批只取一次。
         auto boundary = std::size_t{0};
         auto limit = max_batch;
@@ -720,6 +760,18 @@ inline auto QueueBarrier::next_work(std::array<OwnedMessage, max_batch>& batch) 
                 wake_one_producer_locked();
             }
             return Work{.kind = Work::Kind::flush, .target = boundary};
+        }
+
+        // 同步泵：空队列时立即返回，不等待、不置 worker_waiting_。
+        if (!wait_when_empty) {
+            auto lock = std::lock_guard{mutex_};
+            if (stopping_.load(std::memory_order_seq_cst) &&
+                inflight_.load(std::memory_order_seq_cst) == 0 && empty() &&
+                earliest_boundary_locked() == 0) {
+                worker_finished_ = true;
+                return Work{.kind = Work::Kind::finished};
+            }
+            return std::nullopt;
         }
 
         auto lock = std::unique_lock{mutex_};

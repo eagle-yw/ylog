@@ -44,6 +44,10 @@ public:
         return registry;
     }
 
+    // 可构造的值：测试用局部 Registry 获得未受全局状态污染的命名表，
+    // 时序用例因此不必再单独起一个进程。instance() 与自由函数仍使用全局实例。
+    Registry() = default;
+
     // 创建并注册同步 logger。名字已存在（含保留名 default）时抛。
     auto create(LoggerConfig config) -> std::shared_ptr<Logger> {
         if (DefaultSlot::is_reserved(config.name)) {
@@ -249,7 +253,7 @@ private:
         }
     };
 
-    Registry() = default;
+private:
     Table entries_;
     mutable std::mutex mutex_;
 };
