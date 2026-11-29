@@ -15,41 +15,6 @@ namespace ylog {
 
 namespace detail {
 
-// 异步路径的文本 staging：跨调用保留容量，format_to 直接追加，入队时与槽位互换。
-auto staging_message() -> OwnedMessage& {
-    thread_local OwnedMessage message;
-    return message;
-}
-
-// 拥有型 adapter：异步路径。文本与元信息写进线程局部的 OwnedMessage，
-// 入队时由队列与槽位互换缓冲。
-class owned_staging {
-public:
-    owned_staging() : message_(staging_message()) {}
-    owned_staging(const owned_staging&) = delete;
-    auto operator=(const owned_staging&) -> owned_staging& = delete;
-
-    auto begin() -> std::string& { return message_.begin(); }
-
-    auto attach(Level level,
-                std::string_view name,
-                SourceLocation location,
-                Timestamp timestamp) -> void {
-        message_.attach(Message(level, name, location, {}, timestamp));
-    }
-
-    auto view() const -> Message { return message_.view(); }
-
-    // 容量回收就是队列的缓冲互换，这里没有额外状态。
-    auto reclaim() -> void {}
-
-    // 入队需要拥有型对象本身。
-    auto owned() -> OwnedMessage& { return message_; }
-
-private:
-    OwnedMessage& message_;
-};
-
 // 一次入队丢失的上报文案与分发。Admission 已经带了「为什么丢 + 丢了哪些」，
 // 这里不再包一层同形结构，也不再另立一份同义枚举。
 auto describe_loss(Admission::Outcome result, const std::string& text) -> std::string {

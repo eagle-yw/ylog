@@ -229,7 +229,7 @@ flowchart BT
 | `AnySink` | [sink.cppm](../../src/sinks/sink.cppm) | 类型擦除、格式化、上色、两级锁 | 选择目的地 |
 | `SinkSet` | [sink.cppm](../../src/sinks/sink.cppm) | 顺序扇出、逐 sink 失败锁存 | 具体 I/O |
 | `BasicLogger` | [logger_base.cppm](../../src/logger_base.cppm) | 名称/级别/flush 阈值/sink 集合/级别便捷方法 | 写入策略 |
-| `detail::staging` | [staging.cppm](../../src/staging.cppm) | 生产前导、借用 adapter、重入契约 | 拥有型 adapter（在 `:async`） |
+| `detail::staging` | [staging.cppm](../../src/staging.cppm) | 生产前导、两个 adapter、重入契约 | 具体 logger 的投递决定 |
 | `Logger` | [logger.cppm](../../src/logger.cppm) | 调用线程格式化并同步扇出 | 队列、线程 |
 | `AsyncLogger` | [async.cppm](../../src/async.cppm) | 入队、工作线程、丢弃上报、flush 屏障 | Sink 协议实现 |
 | `QueueBarrier` | [async_queue.cppm](../../src/async_queue.cppm) | 有界队列、序号、溢出策略、停止排空 | 格式化与 I/O |

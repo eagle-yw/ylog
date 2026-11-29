@@ -4,9 +4,10 @@ module;
 #include <cassert>
 
 // 消息生产的唯一前导：级别门之后，两条 log() 都走 produce()，只差 adapter。
-// 实现分区、不导出任何名字；:logger 与 :async 各自构造自己的 adapter。
+// 实现分区、不导出任何名字；本分区同时拥有两个 adapter 与两块线程局部缓冲，
+// 因此是「一个 deep module，两个 adapter」的唯一归宿。
 //
-// 重入契约（整仓唯一陈述点）：三条路径的文本缓冲都是线程局部的。同一线程在
+// 重入契约（整仓唯一陈述点）：两条路径的文本缓冲都是线程局部的。同一线程在
 // formatter、err_handler 或 CallbackSink 回调里再次记录日志会覆盖同一块缓冲，
 // 因此不受支持。AnySink 的 scratch 缓冲同样遵循这条约定。
 module ylog:staging;
@@ -19,15 +20,28 @@ namespace ylog {
 
 namespace detail {
 
-// Staging 协议：begin 清空并交出文本缓冲；attach 接上元信息；view 交出只读
-// Message（只在本次投递期间有效）；reclaim 在投递结束后归还状态。
+// 生产端协议：两条路径共有，produce 只需要这两个动作。
 template <typename T>
-concept Staging = requires(T& staging, Level level, std::string_view name,
-                           SourceLocation location, Timestamp timestamp) {
+concept StagingSource = requires(T& staging,
+                                 Level level,
+                                 std::string_view name,
+                                 SourceLocation location,
+                                 Timestamp timestamp) {
     { staging.begin() } -> std::same_as<std::string&>;
     { staging.attach(level, name, location, timestamp) } -> std::same_as<void>;
+};
+
+// 借用型 adapter 的消费面：同步 sink 直接消费只读视图，随后归还状态。
+template <typename T>
+concept BorrowedStaging = StagingSource<T> && requires(T& staging) {
     { staging.view() } -> std::same_as<Message>;
     { staging.reclaim() } -> std::same_as<void>;
+};
+
+// 拥有型 adapter 的消费面：入队需要的是拥有型对象本身，没有 view / reclaim。
+template <typename T>
+concept OwnedStaging = StagingSource<T> && requires(T& staging) {
+    { staging.owned() } -> std::same_as<OwnedMessage&>;
 };
 
 // 同步路径的 payload 暂存：格式化结果直接写进它，Message 只持视图，
@@ -75,13 +89,43 @@ private:
     std::optional<Message> message_;
 };
 
+// 异步路径的文本 staging：跨调用保留容量，format_to 直接追加，入队时与槽位互换。
+auto staging_message() -> OwnedMessage& {
+    thread_local OwnedMessage message;
+    return message;
+}
+
+// 拥有型 adapter：异步路径。文本与元信息写进线程局部的 OwnedMessage，
+// 入队时由队列与槽位互换缓冲。
+class owned_staging {
+public:
+    owned_staging() : message_(staging_message()) {}
+    owned_staging(const owned_staging&) = delete;
+    auto operator=(const owned_staging&) -> owned_staging& = delete;
+
+    auto begin() -> std::string& { return message_.begin(); }
+
+    auto attach(Level level,
+                std::string_view name,
+                SourceLocation location,
+                Timestamp timestamp) -> void {
+        message_.attach(Message(level, name, location, {}, timestamp));
+    }
+
+    // 容量回收就是队列的缓冲互换，入队需要拥有型对象本身。
+    auto owned() -> OwnedMessage& { return message_; }
+
+private:
+    OwnedMessage& message_;
+};
+
 // 唯一的生产前导：门之后由调用方决定投递方式。时间戳在格式化之后取，
 // 与两条 log() 拆分前的捕获点一致。
 //
 // 只格式化一次：format_to 直接追加进已清空的缓冲，复用它的容量。不用
 // format_to_n + resize_and_overwrite 的快速路径：该回调不允许抛异常（用户 formatter
 // 可以抛），且缓冲不足时会第二次调用 formatter，两次长度不一致会被静默截断。
-template <Staging S, typename TimeFn, typename... Args>
+template <StagingSource S, typename TimeFn, typename... Args>
 auto produce(S& staging,
              Level level,
              std::string_view name,
@@ -95,5 +139,8 @@ auto produce(S& staging,
 }
 
 }  // namespace detail
+
+static_assert(detail::BorrowedStaging<detail::borrowed_staging>);
+static_assert(detail::OwnedStaging<detail::owned_staging>);
 
 }  // namespace ylog
