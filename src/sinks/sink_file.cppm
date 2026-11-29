@@ -2,6 +2,7 @@ export module ylog:sink.file;
 
 import std;
 import :sink;
+import :sink.failure;
 import :detail.errors;
 
 namespace ylog {
@@ -50,7 +51,8 @@ public:
 
     explicit FileSink(FileConfig config)
         : config_(detail::validate_file_config(std::move(config))),
-          stream_(detail::open_file_stream(config_.filename, config_.truncate_on_open)) {}
+          stream_(detail::open_file_stream(config_.filename, config_.truncate_on_open)),
+          reporter_(config_.err_handler, detail::failure_policy::latch) {}
 
     FileSink(const FileSink&) = delete;
     auto operator=(const FileSink&) -> FileSink& = delete;
@@ -69,7 +71,7 @@ public:
     auto flush() -> void {
         stream_.flush();
         if (stream_) {
-            latch_.reset();
+            reporter_.reset();
             return;
         }
         report_("flush");
@@ -80,17 +82,13 @@ private:
     // 让后续写入仍有机会恢复，而不是让 sink 永久死掉。
     auto report_(std::string_view operation) -> void {
         stream_.clear();
-        if (!latch_.enter_failure()) {
-            return;
-        }
-        ylog::detail::errors::safe_err_handler(
-            config_.err_handler,
+        reporter_.report(
             std::format("file sink {} failed for '{}'", operation, config_.filename));
     }
 
     FileConfig config_;
     std::ofstream stream_;
-    ylog::detail::errors::failure_latch latch_;
+    detail::failure_reporter reporter_;
 };
 
 }  // namespace ylog

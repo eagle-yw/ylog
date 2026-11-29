@@ -108,6 +108,27 @@ TEST(RotatingFileSinkTest, ReportsHotPathFailureToHandler) {
     EXPECT_NE(reported.find("flush"), std::string::npos);
 }
 
+TEST(RotatingFileSinkTest, ReportsEveryHotPathFailure) {
+    if (!std::filesystem::exists("/dev/full")) {
+        GTEST_SKIP() << "/dev/full is unavailable";
+    }
+
+    auto reports = 0;
+    auto config = ylog::RotatingFileConfig{};
+    config.filename = "/dev/full";
+    config.err_handler = [&reports](std::string_view) { ++reports; };
+
+    auto sink = ylog::RotatingFileSink(config);
+    // ostream 先缓冲再落盘：失败在 flush 才显形，因此每条都写后刷。
+    sink.write("one\n");
+    sink.flush();
+    sink.write("two\n");
+    sink.flush();
+
+    // 轮转 sink 用 every 策略：不做锁存，每次失败都交给 handler。
+    EXPECT_EQ(reports, 2);
+}
+
 TEST(RotatingFileSinkTest, DefaultErrorHandlerIsRateLimited) {
     if (!std::filesystem::exists("/dev/full")) {
         GTEST_SKIP() << "/dev/full is unavailable";

@@ -36,6 +36,13 @@ public:
 
 namespace detail {
 
+// Sink 的可选能力只在一处探测：Model<T> 读 traits，不再各自写 requires。
+template <Sink T>
+struct sink_traits {
+    static constexpr bool has_flush = requires(T& sink) { sink.flush(); };
+    static constexpr bool has_color = requires(const T& sink) { sink.color_mode(); };
+};
+
 // 每条日志落到本线程的暂存缓冲：格式化在输出锁之外完成，无法复用 sink 内的
 // 共享缓冲；按线程复用，避免每条日志一次分配。
 // 注意：自定义 flag 处理器不得在同一条消息的格式化过程中再次记录日志，
@@ -188,12 +195,12 @@ private:
             : sink_(std::move(sink)) {}
         auto write(std::string_view line) -> void override { sink_.write(line); }
         auto flush() -> void override {
-            if constexpr (requires { sink_.flush(); }) {
+            if constexpr (detail::sink_traits<T>::has_flush) {
                 sink_.flush();
             }
         }
         auto color_mode() const -> ColorMode override {
-            if constexpr (requires { sink_.color_mode(); }) {
+            if constexpr (detail::sink_traits<T>::has_color) {
                 return sink_.color_mode();
             } else {
                 return ColorMode::Never;

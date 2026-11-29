@@ -19,6 +19,7 @@ set(YLOG_MODULE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/clock/clock_user.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/clock/clock.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/sinks/sink.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/sinks/sink_failure.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/sinks/sink_stdout.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/sinks/sink_ostream.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/sinks/sink_file.cppm

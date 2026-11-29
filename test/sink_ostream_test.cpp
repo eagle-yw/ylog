@@ -56,6 +56,38 @@ TEST(OstreamSinkTest, ReportsWriteFailureOnce) {
     EXPECT_EQ(failures.size(), 1);
 }
 
+TEST(OstreamSinkTest, LatchResetsAfterASuccessfulFlush) {
+    // 可切换成败的底层：失败时写入 0 字节、flush 返回 -1，成功时正常完成。
+    struct ToggleStreambuf final : std::streambuf {
+        bool failing{true};
+        auto xsputn(const char*, std::streamsize count) -> std::streamsize override {
+            return failing ? 0 : count;
+        }
+        auto overflow(int_type value) -> int_type override {
+            return failing ? traits_type::eof() : value;
+        }
+        auto sync() -> int override { return failing ? -1 : 0; }
+    };
+
+    auto reports = 0;
+    auto buffer = ToggleStreambuf{};
+    auto stream = std::ostream(&buffer);
+    auto sink = ylog::OstreamSink(ylog::OstreamConfig{
+        .stream = &stream,
+        .err_handler = [&reports](std::string_view) { ++reports; },
+    });
+
+    sink.write("first\n");
+    sink.write("second\n");
+    EXPECT_EQ(reports, 1) << "同一次故障 episode 只应上报一次";
+
+    buffer.failing = false;
+    sink.flush();  // 成功一次 → 复位锁存
+    buffer.failing = true;
+    sink.write("third\n");
+    EXPECT_EQ(reports, 2) << "成功之后的新故障应重新上报";
+}
+
 TEST(StdoutSinkTest, WritesLineVerbatimWithDefaults) {
     static_assert(ylog::Sink<ylog::StdoutSink>);
 

@@ -55,7 +55,9 @@ public:
           stream_(detail::file_stream::open(detail::rotating_sink_name,
                                             config_.filename,
                                             config_.truncate_on_open,
-                                            detail::fail_rotating_config)),
+                                            detail::fail_rotating_config,
+                                            config_.err_handler,
+                                            detail::failure_policy::every)),
           current_size_(detail::file_size_or_zero(config_.filename)) {
         if (config_.rotate_on_open && current_size_ > config_.max_size) {
             rotate_();
@@ -72,22 +74,22 @@ public:
         if (current_size_ + line.size() > config_.max_size) {
             rotate_();
         }
-        if (!stream_.write(line, config_.err_handler)) {
+        if (!stream_.write(line)) {
             return;
         }
         current_size_ += line.size();
     }
 
-    auto flush() -> void { stream_.flush(config_.err_handler); }
+    auto flush() -> void { stream_.flush(); }
 
 private:
     auto rotate_() -> void {
-        stream_.flush(config_.err_handler, "flush before rotate");
+        stream_.flush("flush before rotate");
         stream_.close();
 
         // max_files == 0：没有备份可留，主动截断活动文件是独立语义。
         if (config_.max_files == 0) {
-            stream_.reopen(config_.filename, true, config_.err_handler, "reopen after rotate");
+            stream_.reopen(config_.filename, true, "reopen after rotate");
             current_size_ = 0;
             return;
         }
@@ -120,7 +122,7 @@ private:
         // 活动文件改名失败时它仍在原位。用截断模式重开会清空这段没能轮转的历史日志，
         // 因此按它是否还在原位选择模式：还在就追加，已移走才从空文件写起。
         auto active_exists = detail::path_exists(config_.filename);
-        stream_.reopen(config_.filename, !active_exists, config_.err_handler, "reopen after rotate");
+        stream_.reopen(config_.filename, !active_exists, "reopen after rotate");
         current_size_ =
             active_exists ? detail::file_size_or_zero(config_.filename) : std::size_t{0};
     }

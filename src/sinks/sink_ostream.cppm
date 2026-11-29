@@ -2,6 +2,7 @@ export module ylog:sink.ostream;
 
 import std;
 import :sink;
+import :sink.failure;
 import :detail.errors;
 import :detail.platform;
 
@@ -45,7 +46,8 @@ export struct OstreamConfig {
 export class OstreamSink {
 public:
     explicit OstreamSink(OstreamConfig config)
-        : config_(std::move(config)) {
+        : config_(std::move(config)),
+          reporter_(config_.err_handler, detail::failure_policy::latch) {
         if (config_.stream == nullptr) {
             detail::fail_ostream_config("stream must not be null");
         }
@@ -64,7 +66,7 @@ public:
     auto flush() -> void {
         config_.stream->flush();
         if (!config_.stream->bad()) {
-            latch_.reset();
+            reporter_.reset();
             return;
         }
         report_("flush");
@@ -77,16 +79,12 @@ private:
     // 让后续写入仍有机会恢复，而不是让 sink 永久死掉。
     auto report_(std::string_view operation) -> void {
         config_.stream->clear();
-        if (!latch_.enter_failure()) {
-            return;
-        }
-        ylog::detail::errors::safe_err_handler(config_.err_handler,
-                                               std::format("ostream {} failed", operation));
+        reporter_.report(std::format("ostream {} failed", operation));
     }
 
     OstreamConfig config_;
     ColorMode color_{ColorMode::Never};
-    ylog::detail::errors::failure_latch latch_;
+    detail::failure_reporter reporter_;
 };
 
 }  // namespace ylog

@@ -86,7 +86,9 @@ public:
           stream_(detail::file_stream::open(detail::daily_sink_name,
                                             current_path_,
                                             config_.truncate_on_open,
-                                            detail::fail_daily_config)),
+                                            detail::fail_daily_config,
+                                            config_.err_handler,
+                                            detail::failure_policy::every)),
           next_rotation_(detail::next_midnight(clock_())) {
         if (!current_path_existed_) {
             created_files_.push_back(current_path_);
@@ -104,13 +106,13 @@ public:
         if (now >= next_rotation_) {
             rotate_(now);
         }
-        if (!stream_.write(line, config_.err_handler)) {
+        if (!stream_.write(line)) {
             return;
         }
         apply_retention_();
     }
 
-    auto flush() -> void { stream_.flush(config_.err_handler); }
+    auto flush() -> void { stream_.flush(); }
 
 private:
     auto rotate_(std::chrono::system_clock::time_point now) -> void {
@@ -119,8 +121,7 @@ private:
         // 新文件打开成功后才提交活动路径、下次边界与保留状态。失败时保持旧状态，
         // 下一次写入仍满足 now >= next_rotation_，会再次尝试打开——不会整天不再重开，
         // 也不会把没建成的路径塞进保留列表。
-        if (!stream_.reopen(next_path, config_.truncate_on_open, config_.err_handler,
-                            "open after rotate")) {
+        if (!stream_.reopen(next_path, config_.truncate_on_open, "open after rotate")) {
             return;
         }
         current_path_ = next_path;
