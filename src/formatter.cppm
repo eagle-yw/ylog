@@ -714,6 +714,33 @@ private:
     auto format_value(const Message&, render_context&, std::string&) const -> void override {}
 };
 
+// 连续「秒内稳定」段的合并缓存：把若干个只依赖 std::tm 的字段（及其间字面量）
+// 合成一个操作，同一秒只渲染一次，之后每条消息只 append 一段。
+// %e/%f/%F（秒以下）与 %u/%i/%o/%O（跨消息）不参与合并，颜色标记也会打断合并，
+// 因此不会把每秒都会变化的内容错误地固化。
+class second_segment_formatter final : public flag_formatter {
+public:
+    explicit second_segment_formatter(std::vector<std::unique_ptr<flag_formatter>> ops)
+        : ops_(std::move(ops)) {}
+
+private:
+    auto format_value(const Message& message, render_context& ctx, std::string& dest) const
+        -> void override {
+        if (ctx.second != second_) {
+            second_ = ctx.second;
+            buffer_.clear();
+            for (const auto& op : ops_) {
+                op->format(message, ctx, buffer_);
+            }
+        }
+        dest.append(buffer_);
+    }
+
+    std::vector<std::unique_ptr<flag_formatter>> ops_;
+    mutable std::int64_t second_{std::numeric_limits<std::int64_t>::min()};
+    mutable std::string buffer_;
+};
+
 // `%+`：默认完整格式，等价于
 // `[%Y-%m-%d %H:%M:%S.%e] [%n] [%l] [%s:#] %v`（无来源/无 logger 名时省略对应段）。
 // 与 spdlog 一致，`%+` 忽略 padding。
@@ -965,6 +992,40 @@ private:
     T handler_;
 };
 
+// 该内置 flag 的输出是否只由 std::tm 决定（同一秒内不变）。
+// 只列会置位 need_localtime 的 tm 字段；%E 虽然也按秒取值，但它不触发
+// need_localtime，合并后拿不到 ctx.second，故排除；%& 输出为空，同样排除。
+inline auto is_second_stable_flag(char flag) -> bool {
+    switch (flag) {
+        case 'a':
+        case 'A':
+        case 'b':
+        case 'h':
+        case 'B':
+        case 'c':
+        case 'C':
+        case 'y':
+        case 'Y':
+        case 'D':
+        case 'x':
+        case 'm':
+        case 'd':
+        case 'H':
+        case 'I':
+        case 'M':
+        case 'S':
+        case 'p':
+        case 'r':
+        case 'R':
+        case 'T':
+        case 'X':
+        case 'z':
+            return true;
+        default:
+            return false;
+    }
+}
+
 // 编译结果：只包含操作列表与时间依赖，不含任何调用期状态。
 struct compiled_pattern {
     std::vector<std::unique_ptr<flag_formatter>> formatters;
@@ -980,10 +1041,13 @@ inline auto compile_pattern(
     -> compiled_pattern {
     auto result = compiled_pattern{};
     result.need_localtime = !custom_flags.empty();
+
+    // 先产出「操作 + 是否秒内稳定」，最后再折叠连续的稳定段。
+    auto ops = std::vector<std::pair<std::unique_ptr<flag_formatter>, bool>>{};
     std::string literal;
     auto flush_literal = [&] {
         if (!literal.empty()) {
-            result.formatters.push_back(std::make_unique<literal_formatter>(literal));
+            ops.emplace_back(std::make_unique<literal_formatter>(literal), true);
             literal.clear();
         }
     };
@@ -1002,14 +1066,38 @@ inline auto compile_pattern(
         }
         auto flag = pattern[index++];
         if (auto custom = custom_flags.find(flag); custom != custom_flags.end()) {
-            result.formatters.push_back(custom->second->make_formatter(info));
+            // 自定义 handler 拿到整条消息，不能假定秒内稳定。
+            ops.emplace_back(custom->second->make_formatter(info), false);
             continue;
         }
         auto compiled = make_flag(flag, info);
         result.need_localtime = result.need_localtime || compiled.needs_localtime;
-        result.formatters.push_back(std::move(compiled.formatter));
+        ops.emplace_back(std::move(compiled.formatter), is_second_stable_flag(flag));
     }
     flush_literal();
+
+    // 两个以上的稳定操作才合并；单个操作保持原样，省掉一次缓存判断。
+    auto pending = std::vector<std::unique_ptr<flag_formatter>>{};
+    auto flush_pending = [&] {
+        if (pending.size() >= 2) {
+            result.formatters.push_back(
+                std::make_unique<second_segment_formatter>(std::move(pending)));
+        } else {
+            for (auto& op : pending) {
+                result.formatters.push_back(std::move(op));
+            }
+        }
+        pending.clear();
+    };
+    for (auto& [op, stable] : ops) {
+        if (stable) {
+            pending.push_back(std::move(op));
+        } else {
+            flush_pending();
+            result.formatters.push_back(std::move(op));
+        }
+    }
+    flush_pending();
     return result;
 }
 

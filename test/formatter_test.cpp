@@ -375,3 +375,47 @@ TEST(FormatterTest, Padding) {
     // "Info" 左对齐补到 8 宽度 -> "Info    |msg\n"
     EXPECT_EQ(out, "Info    |msg\n");
 }
+
+// 秒内稳定段按 ctx.second 缓存：跨秒与回拨都必须重新渲染，结果与新建 formatter 一致。
+TEST(FormatterTest, SecondSegmentRefreshesAcrossSecondsAndBackwards) {
+    constexpr auto pattern = std::string_view{"%Y-%m-%d %H:%M:%S.%e [%l] %v"};
+    auto formatter = ylog::PatternFormatter{pattern};
+    auto base = std::chrono::system_clock::time_point{std::chrono::seconds{1'795'000'230}};
+
+    for (auto time : std::array{base, base + std::chrono::seconds{1}, base}) {
+        auto message = ylog::Message(ylog::Level::Info, "n", {}, "msg", time);
+
+        auto reused = std::string{};
+        formatter.format(message, reused);
+
+        auto fresh = std::string{};
+        ylog::PatternFormatter{pattern}.format(message, fresh);
+
+        EXPECT_EQ(reused, fresh);
+    }
+}
+
+// 段只缓存秒内稳定部分：同一秒内的 %o、%e 与 payload 仍逐条更新。
+TEST(FormatterTest, SecondSegmentKeepsSubsecondAndPayloadPerMessage) {
+    auto formatter = ylog::PatternFormatter{"%Y %o|%e|%v"};
+    auto base = std::chrono::system_clock::time_point{std::chrono::seconds{1'795'000'230}} +
+                std::chrono::milliseconds{100};
+    auto first = ylog::Message(ylog::Level::Info, "n", {}, "a", base);
+    auto second =
+        ylog::Message(ylog::Level::Info, "n", {}, "b", base + std::chrono::milliseconds{100});
+    auto third =
+        ylog::Message(ylog::Level::Info, "n", {}, "c", base + std::chrono::milliseconds{800});
+
+    std::string out;
+    formatter.format(first, out);  // 首条的 %o 依赖构造时刻，不参与断言
+
+    auto cases = std::array{
+        std::pair{&second, std::string_view{"100|200|b\n"}},
+        std::pair{&third, std::string_view{"700|900|c\n"}},
+    };
+    for (const auto& [message, expected] : cases) {
+        out.clear();
+        formatter.format(*message, out);
+        EXPECT_TRUE(out.ends_with(expected)) << out;
+    }
+}

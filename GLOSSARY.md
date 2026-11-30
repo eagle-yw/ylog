@@ -82,6 +82,9 @@ _Avoid_: 入队（只描述成功的那一支）、enqueue
 **Staging**：消息生产的共享前导，`ylog:staging` 定义生产端协议 `StagingSource`（`begin / attach`）与两个消费面：`BorrowedStaging`（+ `view / reclaim`，同步路径）与 `OwnedStaging`（+ `owned`，异步路径，入队时与队列槽位互换缓冲）。两个 adapter 分别是借用线程局部 payload 与拥有线程局部 `OwnedMessage`。同一线程重入 `log()`（例如 formatter 或 `err_handler` 里再记一条）会覆盖同一块缓冲，因此不受支持；该契约只在 staging 模块陈述。
 _Avoid_: 临时字符串、临时缓冲、scratch buffer
 
+**秒内稳定段**：pattern 编译时把连续的、输出只由 `std::tm` 决定的内置时间 flag 与字面量折叠成一个 `second_segment_formatter`；整秒渲染一次，同一秒内后续消息只追加缓存视图。`%e/%f/%F`（秒以下）、`%u/%i/%o/%O`（跨消息）、`%E`（不置位 `need_localtime`）、自定义 flag 与 `%^/%$` 不参与，并会打断连续段。`%+` 是单个 formatter，不经过该路径。
+_Avoid_: 时间前缀缓存（会把 `%e` 误包含进去）、前缀快照
+
 **Timestamp**：一次时间戳捕获。`tsc != 0` 时是待换算的原始硬件周期计数，`tsc == 0` 时 `value` 已是墙钟。两种形态让 TSC 与直接取时的时钟共用同一个传递类型。
 _Avoid_: 时间戳结构、clock time
 
