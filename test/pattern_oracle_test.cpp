@@ -28,8 +28,9 @@ constexpr auto source_function = "oracle_func";
 constexpr auto source_line = 42;
 
 auto ylog_message(std::chrono::system_clock::time_point time, bool with_source) -> ylog::Message {
-    auto location = with_source ? ylog::SourceLocation{source_file, source_line, source_function}
-                                : ylog::SourceLocation{"", 0, ""};
+    auto location = with_source
+                        ? ylog::SourceLocation::stable(source_file, source_line, source_function)
+                        : ylog::SourceLocation::stable("", 0, "");
     return ylog::Message(ylog::Level::Info, logger_name, location, payload, time);
 }
 

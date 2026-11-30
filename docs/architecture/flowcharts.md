@@ -39,17 +39,17 @@ flowchart TD
     A["log(loc, level, fmt, args...)"] --> B{"level >= level_ ?<br/>relaxed atomic 读"}
     B -- "否" --> C["直接返回"]
     B -- "是" --> D{"同步还是异步"}
-    D -- "Logger" --> E["格式化到 payload_buffer"]
-    E --> F["Message(level, name, loc, payload)"]
+    D -- "Logger" --> E["format_to_n 写进窗口"]
+    E --> F["Message(level, name, loc, payload, 惰性时钟)"]
     F --> G["sink_set().write(message)"]
-    G --> H{"level >= flush_level()"}
+    G --> H{"flush_request(level) 有值？"}
     H -- "是" --> I["flush()"]
     H -- "否" --> J["返回"]
     I --> J
 
-    D -- "AsyncLogger" --> K["std::format 生成文本"]
+    D -- "AsyncLogger" --> K["format_to_n 写进窗口 + 生产者线程取时"]
     K --> L["MessageFields + OwnedMessage"]
-    L --> M["queue_.admit(...)"]
+    L --> M["queue_.admit(..., FlushRequest)"]
     M --> N{"admission.outcome"}
     N -- "enqueued" --> O["无上报"]
     N -- "overran" --> P["上报：覆盖最旧"]
@@ -194,7 +194,7 @@ flowchart TD
     B -- "同步路径：自定义 sink 抛出" --> G0["SinkSet 同步重载不捕获<br/>向调用方传播<br/>剩余 sink 不再执行"]
 
     B -- "异步路径：sink write / flush 抛错" --> G["guard_call 捕获"]
-    B -- "内置 sink：流 / 文件系统失败" --> G1["failure_reporter 按构造期策略<br/>latch：一次 episode 只报<br/>every：每次失败都报"]
+    B -- "内置 sink：流失败 + 轮转策略的设备动作" --> G1["failure_reporter 按构造期策略<br/>latch：一次 episode 只报<br/>every：每次失败都报"]
     G1 --> J
     G --> H{"失败?"}
     H -- "否" --> I["继续"]
@@ -234,7 +234,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["file_target::write(line)"] --> B{"strategy.should_rotate<br/>current_size + line.size() > max_size ?"}
+    A["file_target::write(line)"] --> B{"strategy.decide(line.size(), false)<br/>current_size + line.size() > max_size ?"}
     B -- "是" --> C["flush 旧文件"]
     C --> D["close"]
     D --> E["index 从 max_files 递减到 1"]
@@ -254,7 +254,7 @@ flowchart TD
     N -- "是" --> O["on_written：current_size += line.size()"]
     N -- "否" --> P["err_handler 上报<br/>不累加大小"]
 
-    Q["file_target::write(line)"] --> R{"strategy.should_rotate<br/>now >= next_rotation ?"}
+    Q["file_target::write(line)"] --> R{"strategy.decide(line.size(), false)<br/>now >= next_rotation ?"}
     R -- "是" --> S["flush / close<br/>切到 {stem}_{YYYY-MM-DD}{ext}<br/>reopen 成功后 on_opened 提交边界"]
     R -- "否" --> T["write(line)"]
     S --> T

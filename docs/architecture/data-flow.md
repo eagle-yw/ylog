@@ -14,7 +14,7 @@ sequenceDiagram
     participant C as 调用方
     participant L as Logger
     participant B as BasicLogger
-    participant P as payload_buffer
+    participant P as owned_text（payload_text）
     participant S as SinkSet
     participant A as AnySink
     participant F as PatternFormatter
@@ -26,7 +26,7 @@ sequenceDiagram
     alt 级别不足
         L-->>C: 直接返回
     else 需要记录
-        L->>P: clear + format_to(back_inserter)<br/>复用已有容量
+        L->>P: window() + format_to_n<br/>复用常驻容量
         P-->>L: 文本视图
         L->>L: Message(level, name(), loc, payload, current_time())<br/>捕获 timestamp 与 thread_id
         L->>S: write(message)
@@ -55,9 +55,11 @@ sequenceDiagram
 
 ## 2. 异步日志：入队
 
-`AsyncLogger::log` 与同步路径共用 `ylog:staging` 的 `produce`：文本用 `std::format_to`
-写进线程局部的 staging `OwnedMessage`，接上只带元信息的 `MessageFields`，再与队列
-槽位互换文本缓冲。生产者不等待 sink 落盘。
+`AsyncLogger::log` 与同步路径共用 `ylog:staging` 的 `produce`：文本用
+`std::format_to_n` 写进线程局部的 staging `OwnedMessage` 的写入窗口，接上只带元信息的
+`MessageFields`，再与队列槽位互换文本缓冲。窗口装不下时按报告的长度扩容并重跑一次
+formatter——这条「短消息一次、超长消息首次两次」的契约写在 `log()` 的公开注释里。
+生产者不等待 sink 落盘。
 
 - staging 是线程局部的：同一线程重入 `log()`（formatter 或 `err_handler` 里再记一条）
   会覆盖它。重入契约只在 `ylog:staging` 陈述，同步与异步路径一致。
@@ -79,10 +81,10 @@ sequenceDiagram
     alt 级别不足
         A-->>C: 直接返回
     else 需要记录
-        A->>A: std::format_to(staging.text)（容量跨次复用）
-        A->>A: staging.attach(Message(level, name(), loc, {}, current_time()))<br/>捕获 timestamp 与 thread_id
+        A->>A: std::format_to_n(staging.window())（容量跨次复用）
+        A->>A: staging.attach(MessageFields)<br/>生产者线程取一次 timestamp，并捕获 thread_id
         A->>A: reached_flush = level >= flush_level()
-        A->>Q: admit(staging, reached_flush)
+        A->>Q: admit(staging, FlushRequest)
         Q->>Q: inflight_++（seq_cst）
         alt stopping_ 已置位
             Q->>Q: outcome = rejected<br/>take_text()
@@ -363,6 +365,10 @@ sequenceDiagram
 flush 旧文件 → close → 策略删备份/改名 → reopen；reopen 失败只上报，下一次写入会再次
 触发轮转。打开成功后才由策略重置大小，再写本条消息。
 
+策略按值持有自己的状态（配置与当前大小），因此移动 sink 是 default 移动：不存在
+「指向兄弟成员的指针」与随之而来的重绑责任。`decide(incoming, forced)` 一次给出
+「是否轮转」与「下一个路径」，构造期的首次打开也走同一个 `on_opened`。
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -374,11 +380,15 @@ sequenceDiagram
 
     A->>R: write(line)<br/>持有 AnySink 锁
     R->>T: write(line)
-    T->>R: strategy.should_rotate(line.size())
-    opt 超过阈值
+    T->>R: strategy.decide(line.size(), forced = false)
+    opt 返回 rotation_plan（超过阈值）
         T->>FS: flush("flush before rotate") → close()
+        T->>R: strategy.prepare_rotation(plan, exit)
         R->>OS: remove({stem}.{max_files}{ext})<br/>rename(source → {stem}.{index}{ext})
-        T->>FS: reopen(filename, truncate = !active_exists)
+        opt 文件系统动作失败
+            R->>FS: exit.report(...)（与流失败同一个 failure_reporter）
+        end
+        T->>FS: reopen(plan.next_path, truncate = !active_exists)
         T->>R: strategy.on_opened：按是否截断重置 current_size
     end
     T->>FS: write(line)
@@ -408,7 +418,7 @@ sequenceDiagram
 
     A->>D: write(line)<br/>持有 AnySink 锁
     D->>T: write(line)
-    T->>D: strategy.should_rotate：now = clock()
+    T->>D: strategy.decide：now = clock()（决策时刻随 plan 交出）
     alt now >= next_rotation
         T->>FS: flush → close
         D->>OS: exists(next_path)（prepare_rotation）
@@ -442,7 +452,7 @@ stateDiagram-v2
     BorrowedView --> Delivered: SinkSet 同步消费完
     Delivered --> [*]
 
-    Formatted --> OwnedMessage: 异步路径 format_to 写入 staging，入队时 swap 缓冲
+    Formatted --> OwnedMessage: 异步路径 format_to_n 写入 staging 窗口，入队时 swap 缓冲
     OwnedMessage --> Queued: admit 成功
     OwnedMessage --> Lost: DiscardNew 或停止后拒绝
     Queued --> Delivering: worker 取批
@@ -454,8 +464,8 @@ stateDiagram-v2
 
 | 字段 | 同步路径来源 | 异步路径来源 |
 | --- | --- | --- |
-| `formatted` | thread_local `payload_buffer()` | `OwnedMessage::text_` |
+| `formatted` | thread_local `owned_text`（`payload_text()`） | `OwnedMessage::text_`（同一个 `owned_text`） |
 | `logger_name` | `BasicLogger::name_`（常驻） | 同一份常驻名字 |
-| `timestamp` | `Message` 构造点 | 生产者构造 `MessageFields` 时 |
+| `timestamp` | 惰性：`Message::timestamp()` 第一次被读时向时钟要一份 | 生产者构造 `MessageFields` 时 |
 | `thread_id` | `Message` 构造点 | 生产者构造 `MessageFields` 时（`OwnedMessage::view()` 不重新捕获） |
 | `location` | 调用点 `SourceLocation` | 同左 |

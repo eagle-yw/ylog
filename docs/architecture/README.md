@@ -14,9 +14,10 @@ Mermaid，GitHub 可直接渲染。
 | 决策 | 含义 | 依据 |
 | --- | --- | --- |
 | 单一模块入口 | 调用方只 `import ylog;`，内部按 partition 拆分 | [ylog.cppm](../../src/ylog.cppm) |
-| Sink 是唯一输出目的地接缝 | `Sink` concept 只要求 `write(std::string_view)`；`flush` / `color_mode` 由 `detail::sink_traits` 统一探测；内置 sink 的 I/O 失败由 `failure_reporter` 按 latch / every 策略上报 | [sink.cppm](../../src/sinks/sink.cppm) |
+| Sink 是唯一输出目的地接缝 | `Sink` concept 只要求 `write(std::string_view)`；`flush` / `color_mode` 由 `detail::sink_traits` 统一探测；内置 sink 的 I/O 失败（含轮转策略的设备动作）由 `failure_reporter` 按 latch / every 策略上报 | [sink.cppm](../../src/sinks/sink.cppm) |
 | sink 集合创建期定型 | 构造后不可增删，只能逐 sink 改 pattern / formatter；空集合合法，语义是丢弃 | [registry.cppm](../../src/registry.cppm) |
 | `Message` 是非拥有视图 | 同步路径借用 thread_local payload；异步路径由队列中的 `OwnedMessage` 拥有文本；元信息以公开聚合 `MessageFields` 交换 | [message.cppm](../../src/message.cppm) |
+| 窗口化文本只有一个拥有者 | `detail::owned_text` 同时持有缓冲与「本次已提交长度」，两条路径共用；`SourceLocation` 用 `stable()` / `borrowed()` 两种构造形态表达生命周期 | [message.cppm](../../src/message.cppm) |
 | 异步是独立组件 | `AsyncLogger` 不实现 `Sink`，每个实例独占一个工作线程与有界队列 | [async.cppm](../../src/async.cppm) |
 | Registry 持有共享句柄 | `create`/`get` 交出 `shared_ptr`；`drop` 只摘除表项，最后一个句柄释放时才析构（异步组件此时排空） | [registry.cppm](../../src/registry.cppm) |
 | 默认 logger 是 Registry 槽位 | `default` 保留、懒创建、常驻；初始集合恰好一个 `StdoutSink` | [registry.cppm](../../src/registry.cppm) |
@@ -38,7 +39,7 @@ flowchart TB
 
     subgraph Core["共享核心"]
         BASE["BasicLogger 模板基类（公开）<br/>name / level / flush_level / sinks / clock"]
-        STAGING["detail::staging<br/>begin / attach<br/>+ view / reclaim | owned"]
+        STAGING["detail::staging<br/>attach（窗口化写入）<br/>+ view / reclaim | owned"]
         SINKSET["detail::SinkSet<br/>顺序扇出 + 失败锁存"]
         ANYSINK["AnySink<br/>类型擦除 + formatter + 颜色"]
         FMT["Formatter / PatternFormatter"]
@@ -126,6 +127,9 @@ flowchart TB
   实现仍只有一份。
 - 两条 `log()` 的生产前导共用 `ylog:staging`：同步用 `borrowed_staging`，异步用
   `owned_staging`，级别门之后只保留投递决定。重入契约只在该分区陈述一次。
+  两者的窗口协议（window / grow / commit 与有效长度）由 `detail::owned_text` 实现一次。
+- 取时是惰性的：同步路径把时钟交给 `Message`，只有真正读时间戳的字段才触发一次读取；
+  异步路径在生产者线程立即取一次。因此不存在「这条消息要不要取时」这条派生缓存。
 - 每个 `AnySink` 持有独立 `Formatter` 克隆，因此同一个 logger 的不同 sink 可以有不同
   pattern，互不影响。
 - 文件类 sink 共用 `ylog:sink.file.target`（流生命周期、轮转顺序、失败策略与重试）与
@@ -254,8 +258,9 @@ flowchart BT
 | `detail::staging` | [staging.cppm](../../src/staging.cppm) | 生产前导、两个 adapter、重入契约 | 具体 logger 的投递决定 |
 | `Logger` | [logger.cppm](../../src/logger.cppm) | 调用线程格式化并同步扇出 | 队列、线程 |
 | `AsyncLogger` | [async.cppm](../../src/async.cppm) | 入队、工作线程、丢弃上报、flush 屏障 | Sink 协议实现 |
+| `ManualPumpLogger` | [async.cppm](../../src/async.cppm) | 与 `AsyncLogger` 同一份队列/投递实现，消费方是调用线程（诊断接缝） | 生产代码 |
 | `QueueBarrier` | [async_queue.cppm](../../src/async_queue.cppm) | 有界队列、序号、溢出策略、停止排空 | 格式化与 I/O |
-| `Registry` | [registry.cppm](../../src/registry.cppm) | 按名称创建/查找/摘除、default 槽位 | 热路径写入 |
+| `Registry` | [registry.cppm](../../src/registry.cppm) | 按名称创建/查找/摘除、default 槽位、控制面（level / flush / pattern） | 热路径写入 |
 
 ## 5. 运行时结构与线程模型
 
@@ -294,10 +299,12 @@ flowchart LR
     C["flush() 调用方"] -.->|"arm/await 屏障"| Q
 ```
 
-- 每个 `AsyncLogger` 独占一个 `std::jthread`，线程数随组件数增长。测试/诊断可把
-  `AsyncLoggerConfig::start_worker` 设为 false，用 `pump()` 在调用线程同步驱动，
-  队列、结算与 flush 语义不变。这些成员与 `Registry` 默认构造、`pending_flush_requests()`、
-  `diagnostics()` 同属「诊断接缝」：默认路径不读取，不构成稳定接口（见 `GLOSSARY.md`）。
+- 每个 `AsyncLogger` 独占一个 `std::jthread`，线程数随组件数增长。「谁消费队列」是一条
+  接缝，有两个真实 adapter：工作线程（`AsyncLogger`，生产路径）与调用线程
+  （`ManualPumpLogger::pump()`，仅测试构造）。生产类型因此没有模式位，队列的
+  `pending_delivered_` / `note_flushed` 单写者假设由类型保证。
+- `ManualPumpLogger`、`Registry` 默认构造、`pending_flush_requests()` 与 `diagnostics()`
+  同属「诊断接缝」：默认路径不读取，不构成稳定接口（见 `GLOSSARY.md`）。
 - 队列有界，容量与溢出策略在构造期固定。队列里只有消息，flush 不占槽位。
 - 生产者只做格式化（写入复用的 staging 缓冲）、swap 入队与锁外上报，不等待落盘。
 - 工作线程把整条循环交给 `QueueBarrier::run(deliver, flush_sinks)`：队列自己取批、结算，
@@ -326,8 +333,8 @@ flowchart LR
    配置，pattern 查询返回快照。
 2. **`Message` 只在投递期间有效**：同步路径活到 `SinkSet::write` 返回，异步路径活到
    `OwnedMessage` 析构。没有 API 返回或保存 `Message`。
-3. **异步文本缓冲互换**：staging、槽位与批次条目用 `std::string::swap` 传递文本缓冲，
-   任何一方都不销毁容量；丢弃/覆盖时用 `take_text()` 移出，不再复制。
+3. **异步文本缓冲互换**：staging、槽位与批次条目用 `owned_text::swap` 传递缓冲与有效
+   长度（两者不可分离）；任何一方都不销毁容量；丢弃/覆盖时用 `take_text()` 移出，不再复制。
 4. **flush 屏障按序号结算**：`flush()` 是处理屏障——返回时，调用前已入队的消息都已交给
    sink（排队期间被覆盖或丢弃的除外），且各 sink 的 `flush` 已被调用；它不保证 sink 写入
    成功，也不保证持久化；`stop()` 不隐式 flush。

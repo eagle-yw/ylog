@@ -12,12 +12,18 @@ import :detail.platform;
 
 namespace ylog {
 
+namespace detail {
+
+class OwnedMessage;
+
+}  // namespace detail
+
 // 源位置。默认构造即在调用点捕获位置，无需宏。
 // 用法：logger.info({}, "msg {}", value) —— {} 触发默认构造捕获。
 //
-// 字段是封装的：来源字符串可能指向调用方的临时存储，而 std::source_location 给出的
-// 是静态存储。修改来源只能经 set_file / set_function，它们会同时把来源标记为借用，
-// 避免「字段改了、所有权标记没改」导致异步路径漏掉复制。
+// 生命周期用两种构造形态表达，不是一个公开布尔：`std::source_location` 与 `stable()`
+// 交出的字符串在消息投递期间保持有效，`borrowed()` 与 set_* 交出的字符串只借用到
+// log() 返回。异步路径据此把借用来源复制进队列，工作线程因此不会读到悬垂字符串。
 export class SourceLocation {
 public:
     SourceLocation(std::source_location loc = std::source_location::current())
@@ -25,43 +31,60 @@ public:
           line_(loc.line()),
           function_(loc.function_name()) {}
 
-    // 显式指定位置：用于构造“无来源”的位置（line 为 0）或测试。
-    // 入参按借用处理——跨线程使用（AsyncLogger）时由队列复制，不能假定静态存储。
-    SourceLocation(std::string_view file, std::uint32_t line, std::string_view function)
-        : file_(file),
-          line_(line),
-          function_(function),
-          transient_(true) {}
+    // 稳定形态：字符串的生命周期不短于这条消息（静态存储，或拥有型消息里的副本）。
+    // 无来源等价于 stable({}, 0, {})。
+    static auto stable(std::string_view file, std::uint32_t line, std::string_view function)
+        -> SourceLocation {
+        auto location = SourceLocation{};
+        location.file_ = file;
+        location.line_ = line;
+        location.function_ = function;
+        return location;
+    }
+
+    // 借用形态：字符串只在本次 log() 调用期间有效，跨线程使用（AsyncLogger）时由
+    // 队列复制。入参不能假定静态存储。
+    static auto borrowed(std::string_view file, std::uint32_t line, std::string_view function)
+        -> SourceLocation {
+        auto location = stable(file, line, function);
+        location.lifetime_ = lifetime::borrowed;
+        return location;
+    }
 
     auto file() const -> std::string_view { return file_; }
     auto line() const -> std::uint32_t { return line_; }
     auto function() const -> std::string_view { return function_; }
 
-    // file / function 是否借用调用方的存储。std::source_location 给出的是静态存储，
-    // 生命周期与进程一致；显式构造或 set_* 后的来源只能活到 log() 返回，异步路径
-    // 据此把来源复制进队列，工作线程因此不会读到悬垂字符串。
-    auto transient() const -> bool { return transient_; }
-
-    // 修改来源字符串必须与「借用」标记一起更新，因此只暴露 setter。
+    // 修改来源字符串即变成借用：只能经 setter 改，所有权形态因此不会与字段脱节。
     auto set_file(std::string_view file) -> void {
         file_ = file;
-        transient_ = true;
+        lifetime_ = lifetime::borrowed;
     }
     auto set_function(std::string_view function) -> void {
         function_ = function;
-        transient_ = true;
+        lifetime_ = lifetime::borrowed;
     }
-    // 行号不影响字符串所有权。
+    // 行号不影响字符串生命周期。
     auto set_line(std::uint32_t line) -> void { line_ = line; }
 
     // 与 spdlog 的 source_loc::empty() 同义：无行号即视为无来源。
     auto empty() const -> bool { return line_ == 0 || file_.empty(); }
 
 private:
+    // 借用事实只服务拥有型消息的复制决策，不进入公开面。
+    friend class detail::OwnedMessage;
+
+    enum class lifetime {
+        stable,
+        borrowed,
+    };
+
+    auto is_borrowed() const -> bool { return lifetime_ == lifetime::borrowed; }
+
     std::string_view file_;
     std::uint32_t line_{0};
     std::string_view function_;
-    bool transient_{false};
+    lifetime lifetime_{lifetime::stable};
 };
 
 // 编译期由反射生成的字段格式串元信息。
@@ -140,8 +163,9 @@ export struct MessageFields {
     Level level = Level::Info;
     std::string_view logger_name;
     // 默认是无来源：不能触发 SourceLocation 的默认构造，否则会捕获本文件的位置。
-    SourceLocation location{std::string_view{}, 0, std::string_view{}};
-    // 原始 TSC 或已经换算好的墙钟，由时钟模块决定。
+    SourceLocation location = SourceLocation::stable({}, 0, {});
+    // 原始 TSC 或已经换算好的墙钟，由时钟模块决定。同步路径把取时推迟到
+    // Message::timestamp()，此时这里可能是零值——读时间请走 timestamp()。
     Timestamp timestamp{};
     std::size_t thread_id{0};
 };
@@ -156,9 +180,10 @@ export struct MessageFields {
 // 元信息以 MessageFields 公开：拥有型消息与测试可以构造完整记录，但文本与来源
 // 仍是借用视图，只在本次投递期间有效。
 //
-// timestamp 与 thread_id 在构造点捕获：异步投递报告的是生产者线程与产生时刻。
-// timestamp 在构造点取一次：默认构造只记录原始 TSC，读取 timestamp() 时才换算成
-// 墙钟；logger 传入的 Timestamp 可能已经带墙钟（System / User 时钟）。
+// thread_id 在构造点捕获：异步投递报告的是生产者线程。
+// timestamp 的取时点由投递路径决定：异步路径在构造点取一次（消息可能晚于生产者
+// 很久才投递）；同步路径只带时钟，第一次读 timestamp() 时才取，纯文本 pattern
+// 因此一次都不读。两种形态的换算时机相同——读取时才把 TSC 变成墙钟并缓存。
 export class Message {
 public:
     // 完整记录：任何真实捕获都可以用它重建视图，不重新取时、不重新捕获线程 id。
@@ -166,19 +191,22 @@ public:
         : fields_(fields),
           formatted_(formatted) {}
 
-    // 时钟模块给出的时间戳：TSC 形态只存原始计数，墙钟形态直接存值。
-    // 真正的换算发生在读取 timestamp() 的线程（同步路径同线程，异步路径是 worker）。
+    // 生产者构造：timestamp 已取好（拥有型路径），或交给 lazy_clock 在第一次
+    // 真正读取时取（同步路径，lazy_clock 非空）。时钟必须活过本条消息的投递：
+    // 同步路径在同一次 log() 调用内消费完，拥有型消息不携带它。
     Message(Level level,
             std::string_view logger_name,
             SourceLocation location,
             std::string_view formatted,
-            Timestamp timestamp)
+            Timestamp timestamp,
+            TimestampClock* lazy_clock = nullptr)
         : Message(MessageFields{.level = level,
                                 .logger_name = logger_name,
                                 .location = location,
                                 .timestamp = timestamp,
                                 .thread_id = ylog::detail::platform::thread_id()},
-                  formatted) {}
+                  formatted,
+                  lazy_clock) {}
 
     // 显式墙钟时间：固定时间用例与 pattern oracle 使用。
     Message(Level level,
@@ -196,21 +224,29 @@ public:
     // 按值返回：来源可能是拥有型消息里的副本，引用会诱使调用方保存。
     auto location() const -> SourceLocation { return fields_.location; }
     auto formatted() const -> std::string_view { return formatted_; }
-    // TSC 形态只在第一次读取时换算，之后复用（multiple sinks / 多个时间字段）；
-    // 已经带墙钟的形态也走同一个 resolve() 并缓存结果。
+    // 取时。带 lazy_clock 的消息（同步路径）在这里才读一次时钟：纯文本 pattern
+    // 永不读它，于是不必为没人要的时间戳付 TSC 读数。TSC 形态只在第一次读取时
+    // 换算，之后复用（multiple sinks / 多个时间字段）。
     // Message 是单次投递视图，不要在多个线程同时调用 timestamp()。
-    //
     auto timestamp() const -> std::chrono::system_clock::time_point {
         if (!resolved_timestamp_) {
-            resolved_timestamp_ = ylog::resolve(fields_.timestamp);
+            resolved_timestamp_ =
+                ylog::resolve(lazy_clock_ != nullptr ? lazy_clock_->now() : fields_.timestamp);
         }
         return *resolved_timestamp_;
     }
     auto thread_id() const -> std::size_t { return fields_.thread_id; }
 
 private:
+    Message(MessageFields fields, std::string_view formatted, TimestampClock* lazy_clock)
+        : fields_(fields),
+          formatted_(formatted),
+          lazy_clock_(lazy_clock) {}
+
     MessageFields fields_;
     std::string_view formatted_;
+    // 非空表示时间戳尚未取：第一次 timestamp() 才向它要一份。
+    TimestampClock* lazy_clock_{nullptr};
     // 首次 timestamp() 的换算结果；只用于避免同一消息被多个 sink / 字段重复换算。
     mutable std::optional<std::chrono::system_clock::time_point> resolved_timestamp_;
 };
@@ -221,8 +257,81 @@ namespace detail {
 // 避免长时间运行时内存随最大消息放大；超过上限的消息仍允许逐条分配。
 inline constexpr std::size_t max_retained_text_capacity{512};
 
+// 同步 payload 的初始写入窗口：覆盖常见日志行；更长的消息按需扩容并留在容量里。
+// 它与 OwnedMessage 的窗口是同一个规则，因此和 owned_text 放在一起，
+// 不再由 staging 定义、却由拥有型消息使用。
+inline constexpr auto min_payload_window = std::size_t{256};
+
+// 窗口化文本的唯一拥有者：缓冲与「本次已提交长度」是同一个值。
+// 旧实现把这套协议写了两遍（borrowed_staging::used_ 与 OwnedMessage::text_length_），
+// 有效长度是缓冲旁边的兄弟字段，view / take / shrink / swap 四处都必须记得它——
+// 漏一处，填充字节就变成消息正文。现在窗口三动作与取走/收缩/交换只实现一次，
+// 同步路径（借用线程局部实例）与异步路径（节点自带实例）共用同一个类型。
+class owned_text {
+public:
+    owned_text() = default;
+    owned_text(const owned_text&) = delete ("窗口化文本独占缓冲，不可拷贝");
+    auto operator=(const owned_text&) -> owned_text& = delete ("窗口化文本独占缓冲，不可拷贝赋值");
+    owned_text(owned_text&&) noexcept = default;
+    auto operator=(owned_text&&) noexcept -> owned_text& = default;
+    ~owned_text() = default;
+
+    // 窗口写入：size 常驻等于容量（只有容量增长时零填充一次），稳态每条不填充。
+    auto window(std::size_t minimum) -> std::span<char> {
+        if (buffer_.capacity() < minimum) {
+            buffer_.reserve(minimum);
+        }
+        if (buffer_.size() != buffer_.capacity()) {
+            buffer_.resize(buffer_.capacity());
+        }
+        return {buffer_.data(), buffer_.size()};
+    }
+
+    // 第一条超过窗口的消息：扩到所需长度并交出新的窗口。
+    auto grow(std::size_t needed) -> std::span<char> {
+        buffer_.resize(needed);
+        return {buffer_.data(), buffer_.size()};
+    }
+
+    // 记录本次消息的有效长度；缓冲区本身仍是写入窗口。
+    auto commit(std::size_t used) -> void {
+        assert(used <= buffer_.size());
+        committed_ = used;
+    }
+
+    auto view() const -> std::string_view {
+        assert(committed_ <= buffer_.size());
+        return {buffer_.data(), committed_};
+    }
+
+    // 丢弃/覆盖上报用：把文本移出去，丢失路径不再多拷一份。
+    // 拥有型路径专用；借用实例（线程局部缓冲）不调用它。
+    auto take() -> std::string {
+        buffer_.resize(committed_);
+        committed_ = 0;
+        return std::move(buffer_);
+    }
+
+    // 投递完成后调用：超过保留上限的缓冲不留在节点里，避免内存随最大消息放大。
+    auto shrink_if_large() -> void {
+        if (buffer_.capacity() > max_retained_text_capacity) {
+            std::string{}.swap(buffer_);
+            committed_ = 0;
+        }
+    }
+
+    auto swap(owned_text& other) noexcept -> void {
+        buffer_.swap(other.buffer_);
+        std::swap(committed_, other.committed_);
+    }
+
+private:
+    std::string buffer_;
+    std::size_t committed_{0};  // 有效长度；buffer_ 的 size 是常驻写入窗口
+};
+
 // 队列里的消息：Message 只是视图，而文本必须活到工作线程投递，
-// 因此队列持有 OwnedMessage——fields 保存元信息，text 是唯一需要拥有的部分。
+// 因此队列持有 OwnedMessage——fields 保存元信息，owned_text 是唯一需要拥有的部分。
 // fields 里的 logger 名视图指向 logger 的常驻名字；组件在排空完成后才析构，
 // 所以工作线程访问期间它始终有效。
 //
@@ -230,24 +339,26 @@ inline constexpr std::size_t max_retained_text_capacity{512};
 // 缓冲，稳态下生产者与消费者都不分配、不释放。formatted 视图由 view() 在交换
 // 之后重建，不保存指向自身成员的视图。
 //
-// 来源是例外：SourceLocation 显式构造时借用调用方的字符串，生产者可能先于 worker
+// 来源是例外：借用形态的 SourceLocation 指向调用方的字符串，生产者可能先于 worker
 // 销毁它们。此时 OwnedMessage 复制 file / function，投递时再接到副本上。
 class OwnedMessage {
 public:
     OwnedMessage() = default;
 
-    // 生产者：文本已经写进 text_，这里接上元信息并复制临时来源。
+    // 生产者：文本已经写进 text_，这里接上元信息并复制借用来源。
     // 直接就地构造 fields，省掉「先构造 Message 再整体拷一次」的中间副本。
+    // 时间戳在生产者线程取一次：异步消息可能晚于生产者很久才投递，取时点必须在
+    // 入队之前，这条理由也正是同步路径可以惰性取时的原因。
     auto attach(Level level,
                 std::string_view logger_name,
                 const SourceLocation& location,
-                Timestamp timestamp) -> void {
+                TimestampClock& clock) -> void {
         fields_.emplace(MessageFields{.level = level,
                                       .logger_name = logger_name,
                                       .location = location,
-                                      .timestamp = timestamp,
+                                      .timestamp = clock.now(),
                                       .thread_id = ylog::detail::platform::thread_id()});
-        if (location.transient()) {
+        if (location.is_borrowed()) {
             if (!file_) {
                 file_.emplace();
             }
@@ -262,74 +373,48 @@ public:
         }
     }
 
-    // 窗口写入：size 常驻等于容量（只有容量增长时零填充一次），
-    // 本次消息的有效长度由 commit() 记录，view() 按它交视图。
-    auto window(std::size_t minimum) -> std::span<char> {
-        if (text_.capacity() < minimum) {
-            text_.reserve(minimum);
-        }
-        if (text_.size() != text_.capacity()) {
-            text_.resize(text_.capacity());
-        }
-        return {text_.data(), text_.size()};
-    }
-
-    // 第一条超过窗口的消息：扩到所需长度并交出新的窗口。
-    auto grow(std::size_t needed) -> std::span<char> {
-        text_.resize(needed);
-        return {text_.data(), text_.size()};
-    }
-
-    auto commit(std::size_t used) -> void { text_length_ = used; }
+    auto window(std::size_t minimum) -> std::span<char> { return text_.window(minimum); }
+    auto grow(std::size_t needed) -> std::span<char> { return text_.grow(needed); }
+    auto commit(std::size_t used) -> void { text_.commit(used); }
 
     auto swap(OwnedMessage& other) noexcept -> void {
         fields_.swap(other.fields_);
         text_.swap(other.text_);
-        std::swap(text_length_, other.text_length_);
         file_.swap(other.file_);
         function_.swap(other.function_);
     }
 
     // 投递时的视图：文本指向 text_ 的有效长度，来源指向本对象的副本（如有），其余
-    // 元信息（含生产者线程 id）原样带回。无临时来源时直接借 fields_ 构造，只拷贝一次。
+    // 元信息（含生产者线程 id）原样带回。无借用来源时直接借 fields_ 构造，只拷贝一次。
     auto view() const -> Message {
         assert(fields_);
-        auto formatted = std::string_view{text_.data(), text_length_};
         if (!file_ || !function_) {
-            return Message(*fields_, formatted);
+            return Message(*fields_, text_.view());
         }
-        // 副本随本对象存活；这里重新构造视图，不保存指向自身成员的 string_view。
+        // 副本随本对象存活，因此这里交出的是稳定形态，不再自称借用；
+        // 不保存指向自身成员的 string_view。
         auto fields = *fields_;
-        fields.location = SourceLocation{std::string_view(*file_), fields.location.line(),
-                                         std::string_view(*function_)};
-        return Message(fields, formatted);
+        fields.location = SourceLocation::stable(std::string_view(*file_), fields.location.line(),
+                                                 std::string_view(*function_));
+        return Message(fields, text_.view());
     }
 
-    // 丢弃/覆盖上报用：把文本移出去，丢失路径不再多拷一份。
+    // 丢弃/覆盖上报用。
     auto take_text() -> std::string {
         fields_.reset();
         file_.reset();
         function_.reset();
-        // 窗口的 size 是容量，先裁到有效长度再交出，避免把填充字节当成消息。
-        text_.resize(text_length_);
-        text_length_ = 0;
-        return std::move(text_);
+        return text_.take();
     }
 
-    // 投递完成后调用：超过保留上限的缓冲不留在批次条目里，避免内存随最大消息放大。
+    // 投递完成后调用：超过保留上限的缓冲不留在批次条目里。
     // 调用方不得再读取本对象。
-    auto shrink_if_large() -> void {
-        if (text_.capacity() > max_retained_text_capacity) {
-            std::string{}.swap(text_);
-            text_length_ = 0;
-        }
-    }
+    auto shrink_if_large() -> void { text_.shrink_if_large(); }
 
 private:
     std::optional<MessageFields> fields_;
-    std::string text_;
-    std::size_t text_length_{0};  // 有效长度；text_ 的 size 是常驻写入窗口
-    // 仅当来源借用调用方存储时非空；为空时 view() 直接用 fields 里的静态来源。
+    owned_text text_;
+    // 仅当来源借用调用方存储时非空；为空时 view() 直接用 fields 里的稳定来源。
     std::optional<std::string> file_;
     std::optional<std::string> function_;
 };

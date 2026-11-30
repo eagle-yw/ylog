@@ -42,23 +42,13 @@ inline auto file_size_or_zero(const std::filesystem::path& path) -> std::size_t 
 }
 
 // 热路径失败的唯一文案出口：sink 名 + 操作 + 路径 + 原因。
-// 流失败与 sink 自己的文件系统失败（删旧文件、改备份名）共用它。
-// handler 有两种来源：文件系统失败按次传入，流失败由 failure_reporter 持有一份副本；
-// 两者都不抓 config_ 成员地址，sink 按值移动后不会悬垂。
+// 流失败与策略的文件系统动作（删旧文件、改备份名）共用它，因此只收 failure_reporter：
+// 裸 handler 的重载已删除——那是绕开 latch / every 的第二条并行的活路径。
 inline auto format_io_failure(std::string_view sink,
                               std::string_view operation,
                               const std::filesystem::path& path,
                               std::string_view reason) -> std::string {
     return std::format("{} {} failed for '{}': {}", sink, operation, path.string(), reason);
-}
-
-inline auto report_io_failure(std::string_view sink,
-                              const ErrorHandler& handler,
-                              std::string_view operation,
-                              const std::filesystem::path& path,
-                              std::string_view reason) -> void {
-    ylog::detail::errors::safe_err_handler(handler,
-                                           format_io_failure(sink, operation, path, reason));
 }
 
 inline auto report_io_failure(std::string_view sink,
@@ -139,7 +129,7 @@ public:
             return true;
         }
         stream_.clear();
-        report_(operation, opened.error().message());
+        report_(operation, path_, opened.error().message());
         return false;
     }
 
@@ -153,7 +143,7 @@ public:
             return true;
         }
         stream_.clear();
-        report_("write", "stream error");
+        report_("write", path_, "stream error");
         return false;
     }
 
@@ -166,19 +156,29 @@ public:
             return true;
         }
         stream_.clear();
-        report_(operation, "stream error");
+        report_(operation, path_, "stream error");
         return false;
     }
 
     auto close() -> void { stream_.close(); }
+
+    // 热路径失败的第二类来源：轮转策略的设备动作（改名、删旧文件、截断）。
+    // 与 write / flush / reopen 共用同一个 reporter，策略因此不持有 handler 副本。
+    auto report(std::string_view operation,
+                const std::filesystem::path& path,
+                std::string_view reason) -> void {
+        report_(operation, path, reason);
+    }
 
 private:
     file_stream(std::string_view sink, ErrorHandler handler, failure_policy policy)
         : sink_(sink),
           reporter_(std::move(handler), policy) {}
 
-    auto report_(std::string_view operation, std::string_view reason) -> void {
-        report_io_failure(sink_, reporter_, operation, path_, reason);
+    auto report_(std::string_view operation,
+                 const std::filesystem::path& path,
+                 std::string_view reason) -> void {
+        report_io_failure(sink_, reporter_, operation, path, reason);
     }
 
     std::string_view sink_;  // 字面量，指向静态存储

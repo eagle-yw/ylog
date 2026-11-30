@@ -15,6 +15,7 @@ module ylog:staging;
 import std;
 import :level;
 import :message;
+import :clock.types;
 
 namespace ylog {
 
@@ -22,9 +23,12 @@ namespace detail {
 
 // 生产端协议：两条路径共有，produce 只需要这一个动作。
 template <typename T>
-concept StagingSource = requires(
-    T& staging, Level level, std::string_view name, SourceLocation location, Timestamp timestamp) {
-    { staging.attach(level, name, location, timestamp) } -> std::same_as<void>;
+concept StagingSource = requires(T& staging,
+                                 Level level,
+                                 std::string_view name,
+                                 SourceLocation location,
+                                 TimestampClock& clock) {
+    { staging.attach(level, name, location, clock) } -> std::same_as<void>;
 };
 
 // 借用型 adapter 的消费面：同步 sink 直接消费只读视图，随后归还状态。
@@ -42,6 +46,7 @@ concept OwnedStaging = StagingSource<T> && requires(T& staging) {
 
 // 窗口写入的消费面：payload 缓冲按「常驻窗口」交出可写指针，commit() 记录本次消息
 // 的有效长度。窗口大小等于缓冲的常驻 size，因此稳态每条不零填充。
+// 它就是 produce 真正要求的全部动作——static_assert 断言的必须是这一个。
 template <typename T>
 concept WindowedStaging = StagingSource<T> && requires(T& staging, std::size_t size) {
     { staging.window() } -> std::same_as<std::span<char>>;
@@ -58,44 +63,31 @@ concept WindowedStaging = StagingSource<T> && requires(T& staging, std::size_t s
 // 刻意不写成 inline：Logger::log 是导出模板，inline 的 thread_local 会把
 // __cxa_thread_atexit 守卫编进每个实例化它的 TU；调用方若先 include <cxxabi.h>
 // （gtest 就是这样），会与导入的声明冲突。这里只在模块内定义一次。
-auto payload_buffer() -> std::string& {
-    thread_local std::string buffer;
-    return buffer;
+auto payload_text() -> owned_text& {
+    thread_local owned_text text;
+    return text;
 }
 
-// 同步 payload 的初始写入窗口：覆盖常见日志行；更长的消息按需扩容并留在容量里。
-inline constexpr auto min_payload_window = std::size_t{256};
-
 // 借用型 adapter：同步路径。sink 在本次调用内消费完视图，缓冲不转移所有权。
+// 窗口协议本身由 owned_text 实现，这里只负责「借哪一块」与视图的存活期。
 class borrowed_staging {
 public:
-    borrowed_staging() : text_(payload_buffer()) {}
+    borrowed_staging() : text_(payload_text()) {}
     borrowed_staging(const borrowed_staging&) = delete ("adapter 借用线程局部缓冲，不可拷贝");
     auto operator=(const borrowed_staging&)
         -> borrowed_staging& = delete ("adapter 借用线程局部缓冲，不可拷贝赋值");
 
-    // 窗口写入：size 常驻等于容量，只有容量增长时才零填充一次；稳态每条不填充。
-    auto window() -> std::span<char> {
-        if (text_.capacity() < min_payload_window) {
-            text_.reserve(min_payload_window);
-        }
-        if (text_.size() != text_.capacity()) {
-            text_.resize(text_.capacity());
-        }
-        return {text_.data(), text_.size()};
-    }
+    auto window() -> std::span<char> { return text_.window(min_payload_window); }
 
-    // 第一条超过当前窗口的消息：扩到所需长度并交出新的窗口。
-    auto grow(std::size_t needed) -> std::span<char> {
-        text_.resize(needed);
-        return {text_.data(), text_.size()};
-    }
+    auto grow(std::size_t needed) -> std::span<char> { return text_.grow(needed); }
 
-    auto commit(std::size_t used) -> void { used_ = used; }
+    auto commit(std::size_t used) -> void { text_.commit(used); }
 
-    auto attach(Level level, std::string_view name, SourceLocation location, Timestamp timestamp)
+    // 同步路径的取时推迟到 formatter：时间戳在这里只是「待取」状态，消息随本次
+    // 调用一起消费，因此时钟的存活期由调用栈保证。
+    auto attach(Level level, std::string_view name, SourceLocation location, TimestampClock& clock)
         -> void {
-        message_.emplace(level, name, location, std::string_view{text_.data(), used_}, timestamp);
+        message_.emplace(level, name, location, text_.view(), Timestamp{}, &clock);
     }
 
     // 视图按引用交出：Message 只在本 adapter 里存活到 reclaim()，sink 在同一次调用内消费。
@@ -107,8 +99,7 @@ public:
     auto reclaim() -> void { message_.reset(); }
 
 private:
-    std::string& text_;
-    std::size_t used_{0};  // 本次消息的有效长度；text_ 的 size 是常驻窗口
+    owned_text& text_;
     std::optional<Message> message_;
 };
 
@@ -119,7 +110,7 @@ auto staging_message() -> OwnedMessage& {
 }
 
 // 拥有型 adapter：异步路径。文本与元信息写进线程局部的 OwnedMessage，
-// 入队时由队列与槽位互换缓冲；窗口语义与同步路径一致，长度由 OwnedMessage 携带。
+// 入队时由队列与槽位互换缓冲；窗口协议与同步路径是同一个 owned_text。
 class owned_staging {
 public:
     owned_staging() : message_(staging_message()) {}
@@ -133,9 +124,10 @@ public:
 
     auto commit(std::size_t used) -> void { message_.commit(used); }
 
-    auto attach(Level level, std::string_view name, SourceLocation location, Timestamp timestamp)
+    // 异步路径在生产者线程取时：消息可能晚于生产者很久才投递，取时点必须在入队之前。
+    auto attach(Level level, std::string_view name, SourceLocation location, TimestampClock& clock)
         -> void {
-        message_.attach(level, name, location, timestamp);
+        message_.attach(level, name, location, clock);
     }
 
     // 容量回收就是队列的缓冲互换，入队需要拥有型对象本身。
@@ -145,19 +137,19 @@ private:
     OwnedMessage& message_;
 };
 
-// 唯一的生产前导：门之后由调用方决定投递方式。时间戳在格式化之后取，
-// 与两条 log() 拆分前的捕获点一致。
+// 唯一的生产前导：门之后由调用方决定投递方式。
 //
 // 两条路径都走「窗口 + format_to_n」：指针写入避免 back_insert_iterator 的逐字符
 // push_back（实测约 12 ns/条）。窗口装不下时 format_to_n 报告所需长度，扩容后重跑
-// 一次；因此超长消息首次出现时 formatter 会被调用两次（标准 formatter 无副作用），
-// 之后同一尺寸只调用一次。
-template <WindowedStaging S, typename TimeFn, typename... Args>
+// 一次——**因此超长消息首次出现时 formatter 会被调用两次**。这是性能优化换来的
+// 调用方可见语义，契约写在公开的 Logger::log / AsyncLogger::log 注释里，而不只住在
+// 这个不可见分区：有副作用的 formatter 只会在这类消息上表现不同。
+template <WindowedStaging S, typename... Args>
 auto produce(S& staging,
              Level level,
              std::string_view name,
              SourceLocation location,
-             TimeFn&& now,
+             TimestampClock& clock,
              std::format_string<Args...> format,
              Args&&... args) -> void {
     auto window = staging.window();
@@ -171,11 +163,15 @@ auto produce(S& staging,
             std::format_to_n(window.data(), window.size(), format, std::forward<Args>(args)...);
     }
     staging.commit(result.size);
-    staging.attach(level, name, location, std::invoke(now));
+    staging.attach(level, name, location, clock);
 }
 
 }  // namespace detail
 
+// produce 要求的是窗口三动作；两个 adapter 都必须满足它。各自的消费面（view /
+// reclaim 与 owned）另外断言，因为它们才决定 produce 之后拿到什么。
+static_assert(detail::WindowedStaging<detail::borrowed_staging>);
+static_assert(detail::WindowedStaging<detail::owned_staging>);
 static_assert(detail::BorrowedStaging<detail::borrowed_staging>);
 static_assert(detail::OwnedStaging<detail::owned_staging>);
 

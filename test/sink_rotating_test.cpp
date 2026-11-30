@@ -373,3 +373,29 @@ TEST(RotatingFileSinkTest, NoBackupsWhenMaxFilesIsZero) {
     EXPECT_FALSE(std::filesystem::exists(directory / "app.1.log"));
     std::filesystem::remove_all(directory);
 }
+
+// 策略按值持有状态，移动因此是 default 移动：没有指向兄弟成员的指针，也就不存在
+// 「忘记 rebind 就把状态写进已移动对象」这条失败路径。这条用例守住该不变量：
+// 移动之后仍然按新的大小继续轮转。
+TEST(RotatingFileSinkTest, KeepsRotatingAfterMove) {
+    auto directory = temp_test_path("move-rebind");
+    std::filesystem::create_directories(directory);
+    auto active = directory / "app.log";
+    auto backup = directory / "app.1.log";
+
+    auto config = ylog::RotatingFileConfig{};
+    config.filename = active.string();
+    config.max_size = 4;
+    config.max_files = 1;
+
+    auto original = ylog::RotatingFileSink(config);
+    auto moved = std::move(original);
+
+    moved.write("aaaa");
+    moved.write("b");  // 4 + 1 > 4：轮转
+    moved.flush();
+
+    EXPECT_EQ(read_all(backup), "aaaa");
+    EXPECT_EQ(read_all(active), "b");
+    std::filesystem::remove_all(directory);
+}

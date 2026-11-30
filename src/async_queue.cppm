@@ -10,6 +10,7 @@ module ylog:async.queue;
 import std;
 import :message;
 import :async.types;
+import :logger.base;
 
 namespace ylog {
 namespace detail {
@@ -101,9 +102,9 @@ public:
 
     // 生产者的唯一入口。Block 在内部等空位，另外两种当场决定后果。
     // 成功时 message 与槽位互换缓冲，调用方拿回可复用的旧缓冲；丢失时文本被移出上报。
-    // flush_on_arrival：本条达到 Flush 阈值，入队成功后把屏障目标推到它——
-    // 生产者不等落盘、不占槽位，与 flush() 共用同一套结算点。
-    auto admit(OwnedMessage& message, bool flush_on_arrival) -> Admission;
+    // flush_request：基类算出的 Flush 请求（级别 + 触发事实），入队成功后把屏障目标
+    // 推到这一条的序号点——生产者不等落盘、不占槽位，与 flush() 共用同一套结算点。
+    auto admit(OwnedMessage& message, std::optional<FlushRequest> flush_request) -> Admission;
 
     // 工作线程入口：队列自己驱动「取批 → 投递 → 结算」的循环，调用方只提供两条动作。
     // deliver 收一条已认领的消息，视图只在调用期间有效；flush_sinks 负责把 sink 落盘。
@@ -115,7 +116,7 @@ public:
         }
     }
 
-    // 非阻塞泵：处理当前积压后立即返回，供 start_worker == false 的同步模式使用。
+    // 非阻塞泵：处理当前积压后立即返回，供调用线程消费的 adapter（测试用）驱动。
     // 与 run 共用同一套取批、结算与 flush 回报逻辑；空队列不等待、不睡眠。
     template <typename Deliver, typename Flush>
     auto drain(Deliver&& deliver, Flush&& flush_sinks) -> void {
@@ -483,7 +484,8 @@ inline auto QueueBarrier::earliest_boundary_locked() const -> std::size_t {
     return boundary;
 }
 
-inline auto QueueBarrier::admit(OwnedMessage& message, bool flush_on_arrival) -> Admission {
+inline auto QueueBarrier::admit(OwnedMessage& message, std::optional<FlushRequest> flush_request)
+    -> Admission {
     if constexpr (diagnostics_enabled) {
         diag_admits_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -561,8 +563,10 @@ inline auto QueueBarrier::admit(OwnedMessage& message, bool flush_on_arrival) ->
     }
 #endif
 
-    if (position && flush_on_arrival) {
+    if (position && flush_request) {
         // 罕见路径（flush_on 默认为 Off）：在屏障锁里登记目标。
+        // 请求值来自 BasicLogger::flush_request()，序号点在这里补上：请求在哪个位置
+        // 落地，屏障就冻结到哪个位置。
         auto lock = std::lock_guard{mutex_};
         if (flush_target_ == 0) {
             flush_target_ = *position + 1;

@@ -76,69 +76,90 @@ inline auto validate_daily_config(DailyFileConfig config) -> DailyFileConfig {
     return config;
 }
 
-// file target 的策略状态：构造期首个流的路径、下次边界与本进程创建的文件（保留记账）。
-// initial_path 只在构造时用来打开首个流；轮转后的路径由 rotation_plan 交给 target。
-struct daily_state {
-    DailyFileConfig config;
-    std::filesystem::path initial_path;
-    std::chrono::system_clock::time_point next_rotation{};
-    std::vector<std::filesystem::path> created_files;
+// 策略自己持有的配置：不含 handler——失败出口由 target 提供。
+struct daily_options {
+    std::string filename;
+    std::size_t max_files;
+    bool truncate_on_open;
+    std::function<std::chrono::system_clock::time_point()> clock;
 };
 
 // 按日轮转：写前比较本进程时钟与边界；新文件打开成功后才提交路径与边界。
+//
+// 旧实现在 should_rotate() 里把「现在几点」暂存给 prepare_rotation()，于是两者只能
+// 按固定顺序调用；任何绕过 should_rotate 的轮转入口都会按 epoch 取文件名。
+// 现在「是否轮转」与「目标路径」由 decide 一次给出，决策时刻随 rotation_plan 一起
+// 交到 on_opened，调用顺序因此不再隐含在成员里。
 struct daily_strategy {
-    daily_state* state;
-    std::chrono::system_clock::time_point pending_now{};
-    bool pending_existed{false};
+    daily_options options;
+    std::chrono::system_clock::time_point next_rotation{};
+    // 本进程创建的文件（保留记账）。启动前就存在的文件不属于本次进程，不计入。
+    std::vector<std::filesystem::path> created_files;
 
-    auto should_rotate(std::size_t) -> bool {
-        pending_now = state->config.clock();
-        return pending_now >= state->next_rotation;
+    auto initial_plan() -> rotation_plan {
+        auto now = options.clock();
+        auto path = daily_path(options.filename, now);
+        return rotation_plan{.next_path = path,
+                             .truncate_on_open = options.truncate_on_open,
+                             .decided_at = now,
+                             .existed = path_exists(path)};
     }
 
-    auto prepare_rotation() -> rotation_plan {
-        auto next_path = daily_path(state->config.filename, pending_now);
-        pending_existed = path_exists(next_path);
-        return {next_path, state->config.truncate_on_open};
+    auto decide(std::size_t) -> std::optional<rotation_plan> {
+        auto now = options.clock();
+        if (now < next_rotation) {
+            return std::nullopt;
+        }
+        auto path = daily_path(options.filename, now);
+        return rotation_plan{.next_path = path,
+                             .truncate_on_open = options.truncate_on_open,
+                             .decided_at = now,
+                             .existed = path_exists(path)};
     }
+
+    // 按日轮转没有设备动作：改名/删除都在保留清理里，路径由 decide 一次算出。
+    auto prepare_rotation(rotation_plan plan, rotation_exit&) -> rotation_plan { return plan; }
 
     auto on_opened(const rotation_plan& plan) -> void {
-        // 打开成功才提交：失败时保持旧状态，下一次写入会再次尝试。
-        state->next_rotation = next_midnight(pending_now);
-        if (!pending_existed) {
-            state->created_files.push_back(plan.next_path);
+        // 打开成功才提交：失败时保持旧状态，下一次写入会再次 decide 并重试。
+        next_rotation = next_midnight(plan.decided_at);
+        if (!plan.existed) {
+            created_files.push_back(plan.next_path);
         }
     }
 
-    auto on_written(std::size_t) -> void { apply_retention(); }
+    auto on_written(std::size_t, rotation_exit& exit) -> void { apply_retention(exit); }
 
-    auto apply_retention() -> void {
-        if (state->config.max_files == 0) {
+    auto apply_retention(rotation_exit& exit) -> void {
+        if (options.max_files == 0) {
             return;
         }
-        while (state->created_files.size() > state->config.max_files) {
-            auto victim = state->created_files.front();
-            state->created_files.erase(state->created_files.begin());
+        while (created_files.size() > options.max_files) {
+            auto victim = created_files.front();
+            created_files.erase(created_files.begin());
             auto error = std::error_code{};
             std::filesystem::remove(victim, error);
             if (error) {
-                report_io_failure(daily_sink_name, state->config.err_handler,
-                                  "remove old daily file", victim, error.message());
+                exit.report("remove old daily file", victim, error.message());
             }
         }
     }
 };
 
-inline auto make_daily_state(DailyFileConfig config) -> daily_state {
-    auto state = daily_state{};
-    state.config = validate_daily_config(std::move(config));
-    // 与重构前一致：构造期取两次时钟（首个流的路径与下次边界各一次）。
-    state.initial_path = daily_path(state.config.filename, state.config.clock());
-    state.next_rotation = next_midnight(state.config.clock());
-    if (!path_exists(state.initial_path)) {
-        state.created_files.push_back(state.initial_path);
-    }
-    return state;
+inline auto make_daily_target(DailyFileConfig config) -> file_target<daily_strategy> {
+    auto validated = validate_daily_config(std::move(config));
+    auto strategy =
+        daily_strategy{.options = daily_options{.filename = std::move(validated.filename),
+                                                .max_files = validated.max_files,
+                                                .truncate_on_open = validated.truncate_on_open,
+                                                .clock = std::move(validated.clock)}};
+    return file_target<daily_strategy>{file_target_config{
+                                           .sink_name = daily_sink_name,
+                                           .on_config_failure = fail_daily_config,
+                                           .handler = std::move(validated.err_handler),
+                                           .policy = failure_policy::every,
+                                       },
+                                       std::move(strategy)};
 }
 
 }  // namespace detail
@@ -146,48 +167,21 @@ inline auto make_daily_state(DailyFileConfig config) -> daily_state {
 export class DailyFileSink {
 public:
     explicit DailyFileSink(DailyFileConfig config)
-        : state_(detail::make_daily_state(std::move(config))),
-          target_(
-              detail::file_target_config{
-                  .sink_name = detail::daily_sink_name,
-                  .path = state_.initial_path,
-                  .truncate = state_.config.truncate_on_open,
-                  .on_config_failure = detail::fail_daily_config,
-                  .handler = state_.config.err_handler,
-                  .policy = detail::failure_policy::every,
-              },
-              detail::daily_strategy{&state_}) {}
+        : target_(detail::make_daily_target(std::move(config))) {}
 
-    DailyFileSink(const DailyFileSink&) =
-        delete ("sink 独占输出流，策略持有自身状态地址，不可拷贝");
+    DailyFileSink(const DailyFileSink&) = delete ("sink 独占输出流，不可拷贝");
     auto operator=(const DailyFileSink&)
-        -> DailyFileSink& = delete ("sink 独占输出流，策略持有自身状态地址，不可拷贝赋值");
+        -> DailyFileSink& = delete ("sink 独占输出流，不可拷贝赋值");
 
-    // 策略里保存了 state_ 的地址，移动后必须重绑。
-    DailyFileSink(DailyFileSink&& other) noexcept
-        : state_(std::move(other.state_)),
-          target_(std::move(other.target_)) {
-        rebind_strategy();
-    }
-
-    auto operator=(DailyFileSink&& other) noexcept -> DailyFileSink& {
-        if (this != &other) {
-            state_ = std::move(other.state_);
-            target_ = std::move(other.target_);
-            rebind_strategy();
-        }
-        return *this;
-    }
-
+    // 策略按值持有状态，移动即默认移动：没有指向兄弟成员的指针，也没有重绑步骤。
+    DailyFileSink(DailyFileSink&&) noexcept = default;
+    auto operator=(DailyFileSink&&) noexcept -> DailyFileSink& = default;
     ~DailyFileSink() = default;
 
     auto write(std::string_view line) -> void { target_.write(line); }
     auto flush() -> void { target_.flush(); }
 
 private:
-    auto rebind_strategy() -> void { target_.strategy().state = &state_; }
-
-    detail::daily_state state_;
     detail::file_target<detail::daily_strategy> target_;
 };
 

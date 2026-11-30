@@ -25,8 +25,12 @@ namespace ylog {
 // 改 pattern。集合为空合法，语义是丢弃。
 //
 // 所有权：表项由 shared_ptr 持有，create / get 交出共享句柄。drop()/drop_all()
-// 只摘除表项；没有其它句柄时析构（含异步排空）发生在 drop() 返回之前，仍有句柄时
-// 推迟到最后一个句柄释放。句柄本身因此自带有效期，不存在「裸指针被 drop 悬垂」。
+// 只回答「表项是否被摘除」，不承诺「对象已析构」——析构与异步排空归最后一个句柄：
+// 没有其它句柄时它们发生在 drop() 返回之前，仍有句柄时推迟到那次释放。
+// 句柄本身因此自带有效期，不存在「裸指针被 drop 悬垂」。
+//
+// 控制面：set_level / flush_all / set_pattern 各走一圈 detail::logger_control，
+// 两种组件在创建期各绑定一次，Registry 不再为每种操作手写 if/else 与两份列表。
 //
 // 并发契约：创建/摘除/配置属配置期操作；flush_all() 先取快照再逐个 flush，避免持锁
 // 等待异步组件的屏障。
@@ -36,6 +40,63 @@ namespace ylog {
 // 的 DefaultSlot 独家持有，create / create_async / drop / drop_all 都经它判定，
 // 不各自写一份字符串比较。
 export inline constexpr std::string_view default_logger_name = "default";
+
+namespace detail {
+
+// 控制面的一条接缝：level / flush / pattern 各一个函数指针，创建期绑定一次。
+// 两种组件各实现一次，Registry 因此不再为每种操作写 if/else 与两份列表；
+// 第三种组件只需要一个新的绑定函数，不需要改 Registry。
+//
+// owner_ 用 shared_ptr<void> 保活：flush_all 的快照因此可以离开注册表锁，
+// 并发 drop 也不会让已快照的对象在 flush 期间被析构。
+class logger_control {
+public:
+    logger_control() = default;
+
+    template <typename T>
+    static auto of(std::shared_ptr<T> handle) -> logger_control {
+        auto control = logger_control{};
+        control.owner_ = handle;
+        control.set_level_ = [](void* object, Level level) {
+            static_cast<T*>(object)->set_level(level);
+        };
+        control.flush_ = [](void* object) { static_cast<T*>(object)->flush(); };
+        control.set_pattern_ = [](void* object, std::string_view pattern) {
+            static_cast<T*>(object)->set_pattern(pattern);
+        };
+        return control;
+    }
+
+    auto set_level(Level level) const -> void {
+        if (set_level_ != nullptr) {
+            set_level_(owner_.get(), level);
+        }
+    }
+
+    auto flush() const -> void {
+        if (flush_ != nullptr) {
+            flush_(owner_.get());
+        }
+    }
+
+    auto set_pattern(std::string_view pattern) const -> void {
+        if (set_pattern_ != nullptr) {
+            set_pattern_(owner_.get(), pattern);
+        }
+    }
+
+private:
+    using set_level_fn = void (*)(void*, Level);
+    using flush_fn = void (*)(void*);
+    using set_pattern_fn = void (*)(void*, std::string_view);
+
+    std::shared_ptr<void> owner_;
+    set_level_fn set_level_{nullptr};
+    flush_fn flush_{nullptr};
+    set_pattern_fn set_pattern_{nullptr};
+};
+
+}  // namespace detail
 
 export class Registry {
 public:
@@ -62,7 +123,7 @@ public:
         }
         // 先构造再插入：构造失败（如 formatter 分配）时不留下空槽位，与异步创建同一提交顺序。
         auto created = std::make_shared<Logger>(std::move(config));
-        entries_.try_emplace(std::move(name)).first->second.synchronous = created;
+        entries_.try_emplace(std::move(name), Entry::for_sync(created));
         return created;
     }
 
@@ -91,7 +152,7 @@ public:
         config.name = name;
         // 先构造再插入：构造失败时不留下空槽位。
         auto created = std::make_shared<AsyncLogger>(std::move(config));
-        entries_.try_emplace(name).first->second.asynchronous = created;
+        entries_.try_emplace(name, Entry::for_async(created));
         return created;
     }
 
@@ -115,9 +176,10 @@ public:
         return entries_.contains(name);
     }
 
-    // 摘除并销毁：同步 logger 直接释放，异步组件在最后一个句柄释放后完成排空。
-    // 没有任何外部句柄时，析构（含排空）发生在 drop() 返回之前。
-    // default 是常驻槽位——default_logger() 缓存了它的引用，摘除会让引用悬垂。
+    // 摘除表项。后置条件只有一条：返回 true 表示这个条目不再在表里。
+    // 析构与异步排空归最后一个句柄——本函数只交出表项那一份 shared_ptr，
+    // 外部还有句柄时它只是少了一个持有者，排空因此推迟到那次释放。
+    // default 是常驻槽位：default_logger() 交出它的引用，摘除会让引用悬垂。
     [[nodiscard("返回值表示是否真的摘除；忽略它会掩盖「名字不存在」或「名字是保留名」")]]
     auto drop(std::string_view name) -> bool {
         if (DefaultSlot::is_reserved(name)) {
@@ -133,7 +195,7 @@ public:
             removed = std::move(it->second);
             entries_.erase(it);
         }
-        return true;  // removed 在此释放对条目的引用，析构因此不持注册表锁
+        return true;  // removed 在此释放表项那一份引用；析构因此不持注册表锁
     }
 
     // 摘除其余全部条目，default 除外（它同样不可摘除，理由见 drop）。
@@ -150,7 +212,9 @@ public:
                 removed.insert(entries_.extract(it++));
             }
         }
-        // 局部表在此析构：异步组件逐个排空，期间不持注册表锁。
+        // 局部表在此析构：期间不持注册表锁。注意这只释放表项那一份引用——
+        // 调用方仍持有句柄的条目不会在这里析构，也不会在这里排空；
+        // 那一次（最后一个句柄释放时）才是它停机的地方。
     }
 
     // 作用于已存在的条目，不触发 default 槽位的懒创建：没人用过默认 logger 时，这里
@@ -158,7 +222,16 @@ public:
     auto set_level(Level level) -> void {
         std::lock_guard lock(mutex_);
         for (auto& [name, entry] : entries_) {
-            entry.apply_level(level);
+            entry.control.set_level(level);
+        }
+    }
+
+    // 为所有已存在的组件设置 pattern（扇出）。与控制面其它操作同口径：
+    // 只作用于表里已有的条目，不触发 default 槽位的懒创建。
+    auto set_pattern(std::string_view pattern) -> void {
+        std::lock_guard lock(mutex_);
+        for (auto& [name, entry] : entries_) {
+            entry.control.set_pattern(pattern);
         }
     }
 
@@ -171,31 +244,23 @@ public:
         if (it == entries_.end()) {
             return false;
         }
-        it->second.apply_level(level);
+        it->second.control.set_level(level);
         return true;
     }
 
     auto flush_all() -> void {
-        // 快照持有共享句柄：即使并发 drop，flush 期间对象仍然存活。
-        auto loggers = std::vector<std::shared_ptr<Logger>>{};
-        auto async_loggers = std::vector<std::shared_ptr<AsyncLogger>>{};
+        // 快照持有控制句柄（含 owner 的 shared_ptr）：即使并发 drop，flush 期间对象
+        // 仍然存活。两种组件共用一个循环——「谁需要哪种 flush」不再需要分支。
+        auto controls = std::vector<detail::logger_control>{};
         {
             std::lock_guard lock(mutex_);
-            loggers.reserve(entries_.size());
-            async_loggers.reserve(entries_.size());
+            controls.reserve(entries_.size());
             for (auto& [name, entry] : entries_) {
-                if (entry.synchronous) {
-                    loggers.push_back(entry.synchronous);
-                } else {
-                    async_loggers.push_back(entry.asynchronous);
-                }
+                controls.push_back(entry.control);
             }
         }
-        for (const auto& logger : loggers) {
-            logger->flush();
-        }
-        for (const auto& logger : async_loggers) {
-            logger->flush();
+        for (const auto& control : controls) {
+            control.flush();
         }
     }
 
@@ -204,19 +269,25 @@ public:
         -> Registry& = delete ("注册表持有全局唯一命名表，不可拷贝赋值");
 
 private:
-    // 一个名字对应一个条目，二者恰有一个非空。句柄由表项共享持有。
+    // 一个名字对应一个条目：typed 句柄回答 get / get_async 的类型问题，
+    // 控制句柄回答 set_level / flush_all / set_pattern。两者由同一次创建绑定。
     struct Entry {
         std::shared_ptr<Logger> synchronous;
         std::shared_ptr<AsyncLogger> asynchronous;
+        detail::logger_control control;
 
-        auto occupied() const -> bool { return synchronous || asynchronous; }
+        static auto for_sync(std::shared_ptr<Logger> handle) -> Entry {
+            auto entry = Entry{};
+            entry.control = detail::logger_control::of(handle);
+            entry.synchronous = std::move(handle);
+            return entry;
+        }
 
-        auto apply_level(Level level) -> void {
-            if (synchronous) {
-                synchronous->set_level(level);
-            } else if (asynchronous) {
-                asynchronous->set_level(level);
-            }
+        static auto for_async(std::shared_ptr<AsyncLogger> handle) -> Entry {
+            auto entry = Entry{};
+            entry.control = detail::logger_control::of(handle);
+            entry.asynchronous = std::move(handle);
+            return entry;
         }
     };
 
@@ -259,8 +330,7 @@ private:
                 LoggerConfig{.name = std::string(default_logger_name),
                              .sinks = make_sinks(AnySink{StdoutSink{}, default_pattern})});
             auto& reference = *created;
-            entries.try_emplace(std::string(default_logger_name)).first->second.synchronous =
-                created;
+            entries.try_emplace(std::string(default_logger_name), Entry::for_sync(created));
             return reference;
         }
     };

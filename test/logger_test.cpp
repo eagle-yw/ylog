@@ -49,7 +49,7 @@ TEST(MessageTest, OwnerRebaseIsNotPartOfPublicSurface) {
 }
 
 TEST(MessageTest, FieldsSnapshotRebuildsViewWithSameMetadata) {
-    auto source = ylog::SourceLocation{"file.cpp", 7, "function"};
+    auto source = ylog::SourceLocation::borrowed("file.cpp", 7, "function");
     auto original = ylog::Message(ylog::Level::Warning, "logger", source, "text",
                                   std::chrono::system_clock::now());
 
@@ -388,4 +388,105 @@ TEST(LoggerTest, ArgumentFormatterThrowsAfterPartialOutputAndNextLogWorks) {
 
     logger.info({}, "after");
     EXPECT_EQ(out, "after\n");
+}
+
+namespace {
+
+// 用户时钟源：数 now() 被读了几次。惰性取时的判据就是「纯文本 pattern 一次都不读」。
+struct CountingClockSource final : ylog::UserClockSource {
+    explicit CountingClockSource(std::atomic<int>* counter) : calls(counter) {}
+
+    std::atomic<int>* calls;
+
+    auto now() -> std::uint64_t override {
+        calls->fetch_add(1, std::memory_order_relaxed);
+        return 1'700'000'000'000'000'000ULL;  // 固定的 Unix 纳秒
+    }
+};
+
+// 正文参数：padding 决定格式化结果的长度，formats 数 formatter 被调用了几次。
+struct CountedValue {
+    static inline std::atomic<int> formats{0};
+    std::size_t padding{0};
+};
+
+}  // namespace
+
+template <>
+struct std::formatter<CountedValue> {
+    template <typename ParseContext>
+    constexpr auto parse(ParseContext& context) {
+        return context.begin();
+    }
+
+    template <typename FormatContext>
+    auto format(const CountedValue& value, FormatContext& context) const ->
+        typename FormatContext::iterator {
+        CountedValue::formats.fetch_add(1, std::memory_order_relaxed);
+        auto out = context.out();
+        *out++ = 'x';
+        for (auto index = std::size_t{0}; index < value.padding; ++index) {
+            *out++ = '.';
+        }
+        return out;
+    }
+};
+
+// 取时不再由 formatter 声明、也不再由 SinkSet 缓存：只有真正读时间戳的字段才会
+// 触发一次时钟读取，而且同一消息的多个字段 / 多个 sink 共用这份结果。
+TEST(LoggerTest, TimestampIsReadLazilyOnlyWhenAPatternNeedsIt) {
+    auto calls = std::atomic<int>{0};
+    auto source = CountingClockSource{&calls};
+
+    auto plain_out = std::string{};
+    auto plain = ylog::Logger(ylog::LoggerConfig{
+        .name = "lazy-plain",
+        .clock = ylog::ClockSpec{ylog::ClockSourceType::User, &source},
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&plain_out}, "%v"}),
+    });
+    plain.info({}, "a");
+    plain.info({}, "b");
+    EXPECT_EQ(calls.load(), 0) << "纯文本 pattern 不该读时钟";
+    EXPECT_EQ(plain_out, "a\nb\n");
+
+    auto time_out = std::string{};
+    auto timed = ylog::Logger(ylog::LoggerConfig{
+        .name = "lazy-timed",
+        .clock = ylog::ClockSpec{ylog::ClockSourceType::User, &source},
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&time_out}, "%Y %T"},
+                                  ylog::AnySink{CaptureSink{&time_out}, "%e"}),
+    });
+    timed.info({}, "c");
+    EXPECT_EQ(calls.load(), 1) << "同一消息的两个时间字段 / 两个 sink 只应读一次时钟";
+    // 时区无关的断言：只认年份，不把本机时区写进用例。
+    EXPECT_NE(time_out.find("2023"), std::string::npos) << time_out;
+}
+
+// 公开契约：短消息的 formatter 只执行一次，超过当前窗口的消息首次出现执行两次
+// （按窗口测量 + 扩容后重跑）。窗口是线程局部的常驻容量，所以「首次出现」只在
+// 新线程上可复现——这正是契约的原文（之后同一尺寸只调用一次）。
+TEST(LoggerTest, FormatterRunsAtMostTwicePerMessage) {
+    auto out = std::string{};
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "counted",
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, "%v"}),
+    });
+
+    // 新线程 = 冷窗口（容量从 0 起，先 reserve 到 256）。
+    auto worker = std::thread{[&logger] {
+        CountedValue::formats.store(0);
+        logger.info({}, "{}", CountedValue{.padding = 0});
+        EXPECT_EQ(CountedValue::formats.load(), 1) << "短消息只应格式化一次";
+
+        CountedValue::formats.store(0);
+        logger.info({}, "{}", CountedValue{.padding = 400});
+        EXPECT_EQ(CountedValue::formats.load(), 2) << "超长消息首次出现会格式化两次";
+
+        CountedValue::formats.store(0);
+        logger.info({}, "{}", CountedValue{.padding = 400});
+        EXPECT_EQ(CountedValue::formats.load(), 1) << "同一尺寸的后续消息只格式化一次";
+    }};
+    worker.join();
+
+    EXPECT_EQ(out.size(), 2u + 402u + 402u) << "超长消息仍必须完整落盘";
 }

@@ -48,37 +48,48 @@ inline auto validate_rotating_config(RotatingFileConfig config) -> RotatingFileC
     return config;
 }
 
-// file target 的策略状态：大小是策略唯一的私有状态。
-struct rotating_state {
-    RotatingFileConfig config;
-    std::size_t current_size{0};
+// 策略自己持有的配置：不含 handler——失败出口由 target 提供，避免同一份 handler
+// 在 sink 里出现第三、第四份副本。
+struct rotating_options {
+    std::string filename;
+    std::size_t max_size;
+    std::size_t max_files;
+    bool truncate_on_open;
 };
 
 // 大小轮转：阈值按「当前大小 + 本行大小」判断；改名在旧流关闭之后进行。
+// 状态（配置与当前大小）是策略的成员，移动策略即完成移动，无需重绑。
 struct rotating_strategy {
-    rotating_state* state;
+    rotating_options options;
+    std::size_t current_size{0};
 
-    auto should_rotate(std::size_t incoming) const -> bool {
-        return state->current_size + incoming > state->config.max_size;
+    auto initial_plan() const -> rotation_plan {
+        return {.next_path = options.filename, .truncate_on_open = options.truncate_on_open};
     }
 
-    auto prepare_rotation() -> rotation_plan {
-        auto& config = state->config;
-        // max_files == 0：没有备份可留，主动截断活动文件是独立语义。
-        if (config.max_files == 0) {
-            return {config.filename, true};
+    auto decide(std::size_t incoming) const -> std::optional<rotation_plan> {
+        if (current_size + incoming <= options.max_size) {
+            return std::nullopt;
+        }
+        // max_files == 0：没有备份可留，主动截断活动文件是独立语义，不需要改名。
+        return rotation_plan{.next_path = options.filename,
+                             .truncate_on_open = options.max_files == 0};
+    }
+
+    auto prepare_rotation(rotation_plan plan, rotation_exit& exit) -> rotation_plan {
+        if (options.max_files == 0) {
+            return plan;
         }
 
-        for (std::size_t index = config.max_files; index > 0; --index) {
-            auto source = index == 1 ? std::filesystem::path(config.filename)
-                                     : backup_path(config.filename, index - 1);
-            auto target = backup_path(config.filename, index);
+        for (std::size_t index = options.max_files; index > 0; --index) {
+            auto source = index == 1 ? std::filesystem::path(options.filename)
+                                     : backup_path(options.filename, index - 1);
+            auto target = backup_path(options.filename, index);
             auto error = std::error_code{};
-            if (index == config.max_files) {
+            if (index == options.max_files) {
                 std::filesystem::remove(target, error);
                 if (error) {
-                    report_io_failure(rotating_sink_name, config.err_handler,
-                                      "remove oldest backup", target, error.message());
+                    exit.report("remove oldest backup", target, error.message());
                     error.clear();
                 }
             }
@@ -88,29 +99,40 @@ struct rotating_strategy {
             }
             std::filesystem::rename(source, target, error);
             if (error) {
-                report_io_failure(rotating_sink_name, config.err_handler, "rotate rename", target,
-                                  error.message());
+                exit.report("rotate rename", target, error.message());
                 error.clear();
             }
         }
 
         // 活动文件改名失败时它仍在原位。用截断模式重开会清空这段没能轮转的历史日志，
         // 因此按它是否还在原位选择模式：还在就追加，已移走才从空文件写起。
-        auto active_exists = path_exists(config.filename);
-        return {config.filename, !active_exists};
+        plan.truncate_on_open = !path_exists(options.filename);
+        return plan;
     }
 
     auto on_opened(const rotation_plan& plan) -> void {
-        state->current_size = plan.truncate_on_open ? 0 : file_size_or_zero(plan.next_path);
+        // 大小在流打开之后测量：truncate_on_open 时旧内容已清空。
+        current_size = plan.truncate_on_open ? 0 : file_size_or_zero(plan.next_path);
     }
 
-    auto on_written(std::size_t bytes) -> void { state->current_size += bytes; }
+    auto on_written(std::size_t bytes, rotation_exit&) -> void { current_size += bytes; }
 };
 
-inline auto make_rotating_state(RotatingFileConfig config) -> rotating_state {
-    auto state = rotating_state{};
-    state.config = validate_rotating_config(std::move(config));
-    return state;
+inline auto make_rotating_target(RotatingFileConfig config) -> file_target<rotating_strategy> {
+    auto validated = validate_rotating_config(std::move(config));
+    auto strategy = rotating_strategy{
+        .options = rotating_options{.filename = std::move(validated.filename),
+                                    .max_size = validated.max_size,
+                                    .max_files = validated.max_files,
+                                    .truncate_on_open = validated.truncate_on_open}};
+    return file_target<rotating_strategy>{file_target_config{
+                                              .sink_name = rotating_sink_name,
+                                              .rotate_on_open = validated.rotate_on_open,
+                                              .on_config_failure = fail_rotating_config,
+                                              .handler = std::move(validated.err_handler),
+                                              .policy = failure_policy::every,
+                                          },
+                                          std::move(strategy)};
 }
 
 }  // namespace detail
@@ -118,54 +140,21 @@ inline auto make_rotating_state(RotatingFileConfig config) -> rotating_state {
 export class RotatingFileSink {
 public:
     explicit RotatingFileSink(RotatingFileConfig config)
-        : state_(detail::make_rotating_state(std::move(config))),
-          target_(
-              detail::file_target_config{
-                  .sink_name = detail::rotating_sink_name,
-                  .path = state_.config.filename,
-                  .truncate = state_.config.truncate_on_open,
-                  .on_config_failure = detail::fail_rotating_config,
-                  .handler = state_.config.err_handler,
-                  .policy = detail::failure_policy::every,
-              },
-              detail::rotating_strategy{&state_}) {
-        // 大小在流打开之后测量：truncate_on_open 时旧内容已清空。
-        state_.current_size = detail::file_size_or_zero(state_.config.filename);
-        if (state_.config.rotate_on_open && state_.current_size > state_.config.max_size) {
-            target_.rotate_now();
-        }
-    }
+        : target_(detail::make_rotating_target(std::move(config))) {}
 
-    RotatingFileSink(const RotatingFileSink&) =
-        delete ("sink 独占输出流，策略持有自身状态地址，不可拷贝");
+    RotatingFileSink(const RotatingFileSink&) = delete ("sink 独占输出流，不可拷贝");
     auto operator=(const RotatingFileSink&)
-        -> RotatingFileSink& = delete ("sink 独占输出流，策略持有自身状态地址，不可拷贝赋值");
+        -> RotatingFileSink& = delete ("sink 独占输出流，不可拷贝赋值");
 
-    // 策略里保存了 state_ 的地址，移动后必须重绑。
-    RotatingFileSink(RotatingFileSink&& other) noexcept
-        : state_(std::move(other.state_)),
-          target_(std::move(other.target_)) {
-        rebind_strategy();
-    }
-
-    auto operator=(RotatingFileSink&& other) noexcept -> RotatingFileSink& {
-        if (this != &other) {
-            state_ = std::move(other.state_);
-            target_ = std::move(other.target_);
-            rebind_strategy();
-        }
-        return *this;
-    }
-
+    // 策略按值持有状态，移动即默认移动：没有指向兄弟成员的指针，也没有重绑步骤。
+    RotatingFileSink(RotatingFileSink&&) noexcept = default;
+    auto operator=(RotatingFileSink&&) noexcept -> RotatingFileSink& = default;
     ~RotatingFileSink() = default;
 
     auto write(std::string_view line) -> void { target_.write(line); }
     auto flush() -> void { target_.flush(); }
 
 private:
-    auto rebind_strategy() -> void { target_.strategy().state = &state_; }
-
-    detail::rotating_state state_;
     detail::file_target<detail::rotating_strategy> target_;
 };
 

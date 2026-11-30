@@ -7,13 +7,13 @@ Ylog 是一个基于 C++26 模块构建的日志库。它把日志级别、消�
 **Level**：日志的严重性等级，如 trace、debug、info、warning、error、critical。
 _Avoid_: 严重度、日志等级
 
-**Message**：一次日志记录的内容与其来源位置的结合体，是格式化与输出之间的传递单位。内容与 logger 名都是借用视图，只在同步投递期间有效；异步投递由内部拥有型消息保证文本存活，文本缓冲在 staging / 槽位 / 批次条目之间互换。默认构造由 logger 选定的时钟给出 `Timestamp`，`timestamp()` 首次读取时才换算成墙钟并缓存。
+**Message**：一次日志记录的内容与其来源位置的结合体，是格式化与输出之间的传递单位。内容与 logger 名都是借用视图，只在同步投递期间有效；异步投递由内部拥有型消息保证文本存活，文本缓冲在 staging / 槽位 / 批次条目之间互换。取时是惰性的：同步路径只在 `timestamp()` 第一次被读取时才向 logger 的时钟要一份 `Timestamp`，换算结果同时缓存；异步路径在生产者线程取一次。
 _Avoid_: 日志条目、LogEntry、record
 
 **MessageFields**：一条记录的元信息聚合（`Level`、logger 名、`SourceLocation`、`Timestamp`、线程 id），公开只读构造与访问。`Message` 与拥有型消息用它交换元信息，不参与文本所有权。
 _Avoid_: 消息头、header、metadata
 
-**SourceLocation**：一条日志产生处的源文件、行号与函数信息。
+**SourceLocation**：一条日志产生处的源文件、行号与函数信息。生命周期由两种构造形态表达：`stable()`（`std::source_location` 的静态存储，或拥有型消息里的副本）与 `borrowed()`（只活到 `log()` 返回，异步路径据此复制）；改来源的 setter 会把形态变为借用。
 _Avoid_: 调用点、调用位置
 
 **Sink**：日志条目的输出目的地；通过 `Sink` concept 约束，决定一条已格式化的消息送往何处。
@@ -61,7 +61,7 @@ _Avoid_: 记录器实例、log object
 **AsyncLogger**：把 Message 入队、由工作线程投递给 Sink 的 Logger。
 _Avoid_: 异步记录器、async sink
 
-**诊断接缝**：公开面上只为测试与诊断存在的成员，不构成稳定接口，默认路径不读取：`Registry` 默认构造、`AsyncLoggerConfig::start_worker`、`AsyncLogger::pump()`、`pending_flush_requests()` 与 `diagnostics()`。生产代码不得依赖它们；新增同类成员必须先评审核准并在此登记。
+**诊断接缝**：公开面上只为测试与诊断存在的成员，不构成稳定接口，默认路径不读取：`Registry` 默认构造、`ManualPumpLogger`（异步组件的调用线程消费 adapter）、`pending_flush_requests()` 与 `diagnostics()`。生产代码不得依赖它们；新增同类成员必须先评审核准并在此登记。
 _Avoid_: 测试接口、debug API、后门
 
 **OverflowPolicy**：`AsyncLogger` 队列满时的处置方式，构造后不可变。`Block` 等待空位，`OverrunOldest` 覆盖最旧的一条，`DiscardNew` 丢弃新来的一条。
@@ -79,7 +79,7 @@ _Avoid_: 序号、seq
 **准入**：生产者把一条消息交给队列的整个过程（`QueueBarrier::admit`），包括按 `OverflowPolicy` 等待空位、覆盖最旧或丢弃。它的耗时是交接成本的直接度量（诊断字段 `admit_ns`）。
 _Avoid_: 入队（只描述成功的那一支）、enqueue
 
-**Staging**：消息生产的共享前导，`ylog:staging` 定义生产端协议 `StagingSource`（`begin / attach`）与两个消费面：`BorrowedStaging`（+ `view / reclaim`，同步路径）与 `OwnedStaging`（+ `owned`，异步路径，入队时与队列槽位互换缓冲）。两个 adapter 分别是借用线程局部 payload 与拥有线程局部 `OwnedMessage`。同一线程重入 `log()`（例如 formatter 或 `err_handler` 里再记一条）会覆盖同一块缓冲，因此不受支持；该契约只在 staging 模块陈述。
+**Staging**：消息生产的共享前导，`ylog:staging` 定义生产端协议 `StagingSource`（`attach`）与两个消费面：`BorrowedStaging`（+ `view / reclaim`，同步路径）与 `OwnedStaging`（+ `owned`，异步路径，入队时与队列槽位互换缓冲）；`produce` 只要求 `WindowedStaging`（`window / grow / commit`）。两个 adapter 分别是借用线程局部 payload 与拥有线程局部 `OwnedMessage`，窗口协议本身由 `detail::owned_text` 实现一次。同一线程重入 `log()`（例如 formatter 或 `err_handler` 里再记一条）会覆盖同一块缓冲，因此不受支持；该契约只在 staging 模块陈述。`produce` 对超过初始窗口的消息会重跑一次 formatter，这条语义同时写在 `Logger::log` / `AsyncLogger::log` 的公开注释里。
 _Avoid_: 临时字符串、临时缓冲、scratch buffer
 
 **秒内稳定段**：pattern 编译时把连续的、输出只由 `std::tm` 决定的内置时间 flag 与字面量折叠成一个 `second_segment_formatter`；整秒渲染一次，同一秒内后续消息只追加缓存视图。`%e/%f/%F`（秒以下）、`%u/%i/%o/%O`（跨消息）、`%E`（不置位 `need_localtime`）、自定义 flag 与 `%^/%$` 不参与，并会打断连续段。`%+` 是单个 formatter，不经过该路径。
@@ -103,13 +103,13 @@ _Avoid_: rdtsc 时间、硬件时钟、TSC 时间戳
 **Flush 屏障**：`flush()` 的处理屏障语义——它返回时，此前入队的消息都已交给 sink（排队期间被覆盖或丢弃的除外），且每个 Sink 的 `flush` 都已被调用；不保证 sink 写入成功，也不保证持久化。
 _Avoid_: 同步点、flush 完成
 
-**Flush 阈值**：`flush_on(Level)` 设定的级别，达到该级别的消息写出后由组件主动调用 sink 的 `flush`，默认 `Off`（从不触发）；同步组件在调用线程 flush，异步组件交给工作线程，生产者不等 flush 完成。
+**Flush 阈值**：`flush_on(Level)` 设定的级别，达到该级别的消息写出后由组件主动调用 sink 的 `flush`，默认 `Off`（从不触发）。「这条消息是否触发」只由 `BasicLogger::flush_request()` 回答并交出一个 `FlushRequest`；执行时机归投递路径：同步组件立即 flush，异步组件把请求交给队列冻结目标（序号点在入队时补上），生产者不等 flush 完成。
 _Avoid_: 自动 flush、flush 间隔
 
 **丢弃上报 / 覆盖上报**：非阻塞策略每丢掉一条消息就经 ErrorHandler 通知一次；组件不提供丢弃计数器。
 _Avoid_: 丢弃统计、溢出次数
 
-**Registry**：按名称管理 `Logger` 实例的集中位置，负责创建、查找与移除；创建是 sink 集合的定型点。表项由 `shared_ptr` 持有，`create` / `get` 交出共享句柄；`drop` 只摘除表项，最后一个句柄释放时才析构。已占用的名字（含保留名 `default`）一律拒绝，创建只有这一条后置条件。
+**Registry**：按名称管理 `Logger` 实例的集中位置，负责创建、查找与移除；创建是 sink 集合的定型点。表项由 `shared_ptr` 持有，`create` / `get` 交出共享句柄；`drop` 只摘除表项，最后一个句柄释放时才析构。已占用的名字（含保留名 `default`）一律拒绝，创建只有这一条后置条件。控制面（`set_level` / `set_pattern` / `flush_all`）经 `detail::logger_control` 对所有条目各走一圈，不再为同步 / 异步各写一份分支。
 _Avoid_: 日志管理器、factory
 
 **Default 槽位**：Registry 中名为 `default` 的常驻条目，由 `Registry::default_logger()` 独家创建，初始 Sink Set 就是一个 `StdoutSink`；不可摘除，因为自由函数缓存了它的引用。`default` 是**保留名**：它先于槽位创建生效，`create_async("default")` 无条件拒绝且不留槽位，而 `contains("default")` 在首次使用前仍为 `false`。

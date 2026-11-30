@@ -826,12 +826,11 @@ inline auto parse_padding(std::string_view pattern, std::size_t& index) -> paddi
 }
 
 // 单个 flag 的编译产物：操作对象，以及该 flag 是否依赖本地时间。
+// 「是否取时」不再是编译期的附加表：只有真正读 message.timestamp() 的 formatter
+// 才会触发时钟读取，这条事实由实现本身表达，不需要与 make_flag 手工同步。
 struct compiled_flag {
     std::unique_ptr<flag_formatter> formatter;
     bool needs_localtime{false};
-    // 该 flag 是否读取 message.timestamp()（%e/%f/%F/%E/%u/%i/%o/%O/%+）。
-    // 与 needs_localtime 分开：秒以下与跨消息字段不依赖 std::tm，但同样要取时。
-    bool needs_timestamp{false};
 };
 
 // 将单个 flag 编译为操作对象。时间依赖与操作对象一起返回，
@@ -853,7 +852,7 @@ inline auto make_flag(char flag, padding_info info) -> compiled_flag {
 
         case '+':
             // spdlog 的 full_formatter 不使用 padding。
-            return {std::make_unique<full_formatter>(), true, true};
+            return {std::make_unique<full_formatter>(), true};
 
         case 'a':
             return {std::make_unique<name_list_formatter>(short_weekday, info), true};
@@ -902,13 +901,13 @@ inline auto make_flag(char flag, padding_info info) -> compiled_flag {
             return {std::make_unique<timezone_formatter>(info), true};
 
         case 'e':
-            return {std::make_unique<fraction_formatter<3>>(info), false, true};
+            return {std::make_unique<fraction_formatter<3>>(info)};
         case 'f':
-            return {std::make_unique<fraction_formatter<6>>(info), false, true};
+            return {std::make_unique<fraction_formatter<6>>(info)};
         case 'F':
-            return {std::make_unique<fraction_formatter<9>>(info), false, true};
+            return {std::make_unique<fraction_formatter<9>>(info)};
         case 'E':
-            return {std::make_unique<epoch_formatter>(info), false, true};
+            return {std::make_unique<epoch_formatter>(info)};
 
         case '@':
             return {std::make_unique<source_location_formatter>(info)};
@@ -927,16 +926,13 @@ inline auto make_flag(char flag, padding_info info) -> compiled_flag {
             return {std::make_unique<color_stop_formatter>()};
 
         case 'u':
-            return {std::make_unique<elapsed_formatter<std::chrono::nanoseconds>>(info), false,
-                    true};
+            return {std::make_unique<elapsed_formatter<std::chrono::nanoseconds>>(info)};
         case 'i':
-            return {std::make_unique<elapsed_formatter<std::chrono::microseconds>>(info), false,
-                    true};
+            return {std::make_unique<elapsed_formatter<std::chrono::microseconds>>(info)};
         case 'o':
-            return {std::make_unique<elapsed_formatter<std::chrono::milliseconds>>(info), false,
-                    true};
+            return {std::make_unique<elapsed_formatter<std::chrono::milliseconds>>(info)};
         case 'O':
-            return {std::make_unique<elapsed_formatter<std::chrono::seconds>>(info), false, true};
+            return {std::make_unique<elapsed_formatter<std::chrono::seconds>>(info)};
 
         case '&':
             return {std::make_unique<mdc_formatter>(info)};
@@ -1022,13 +1018,12 @@ inline auto is_second_stable_flag(char flag) -> bool {
     }
 }
 
-// 编译结果：只包含操作列表与时间依赖，不含任何调用期状态。
+// 编译结果：只包含操作列表与本地时间依赖，不含任何调用期状态。
+// 「要不要取时」不在编译结果里：取时由 Message 在第一次被真正读取时完成，
+// 因此不存在「模式与它的派生属性分属两个 owner」。
 struct compiled_pattern {
     std::vector<std::unique_ptr<flag_formatter>> formatters;
     bool need_localtime{false};
-    // pattern 是否会读 message.timestamp()。纯文本 pattern（如 %v）为 false，
-    // 同步路径据此跳过 TSC 捕获；need_localtime 为 true 时必然也为 true。
-    bool need_timestamp{false};
 };
 
 // 从「pattern + 注册表」一次性产出编译结果：换 pattern、注册 flag 与 clone 都只替换它。
@@ -1071,12 +1066,9 @@ inline auto compile_pattern(
         }
         auto compiled = make_flag(flag, info);
         result.need_localtime = result.need_localtime || compiled.needs_localtime;
-        result.need_timestamp = result.need_timestamp || compiled.needs_timestamp;
         ops.emplace_back(std::move(compiled.formatter), is_second_stable_flag(flag));
     }
     flush_literal();
-    // 所有 tm 字段与自定义 handler 都从时间戳派生，need_localtime 蕴含取时。
-    result.need_timestamp = result.need_timestamp || result.need_localtime;
 
     // 两个以上的稳定操作才合并；单个操作保持原样，省掉一次缓存判断。
     auto pending = std::vector<std::unique_ptr<flag_formatter>>{};
@@ -1112,9 +1104,6 @@ public:
     // 把 message 渲染进 dest，并返回本次标出的上色区间（`%^`/`%$`，或 `%+` 的级别名）。
     // 文本与区间是同一次调用的产物，调用方不必再取一次「上一次 format 的状态」。
     virtual auto format(const Message& message, std::string& dest) -> ColorRange = 0;
-    // 该 formatter 是否会读取 message.timestamp()。同步路径据此决定是否取时；
-    // 默认 true 是保守值，自定义 formatter 不覆盖也能正确工作。
-    virtual auto needs_timestamp() const noexcept -> bool { return true; }
     virtual auto set_pattern(std::string_view) -> void {
         ylog::detail::errors::fail_config(
             "this Formatter does not support set_pattern; use PatternFormatter or inject a "
@@ -1140,9 +1129,6 @@ public:
     }
 
     auto pattern() const -> std::string_view override { return pattern_; }
-
-    // 只由当前编译结果回答：纯文本 pattern 不触发取时。
-    auto needs_timestamp() const noexcept -> bool override { return compiled_.need_timestamp; }
 
     template <PatternFlag T>
     auto add_flag(char flag, T handler) -> void {

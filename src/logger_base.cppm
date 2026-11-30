@@ -11,6 +11,14 @@ import :detail.errors;
 
 namespace ylog {
 
+// 一条消息触发的 flush 请求。触发规则的唯一定义点在 BasicLogger::flush_request()，
+// 执行时机则由投递路径决定：同步路径立即落盘，异步路径把它交给队列冻结目标
+// （序号点在入队时由队列补上）。级别随请求一起交出，让消费方能判断是哪条消息
+// 触发的，而不是只拿到一个 bool。
+export struct FlushRequest {
+    Level level{Level::Off};
+};
+
 // Logger 与 AsyncLogger 的公共面：名称、级别、创建期定型的 sink 集合、时钟与六个级别便捷方法。
 // 派生类只保留差异部分（同步直写 / 异步入队），公开继承让这些成员直接长在派生类上。
 //
@@ -48,6 +56,15 @@ public:
     // 与 set_level 同属运行期可改的原子配置，热路径只做一次 relaxed 读。
     auto flush_on(Level target) -> void { flush_level_.store(target, std::memory_order_relaxed); }
     auto flush_level() const -> Level { return flush_level_.load(std::memory_order_relaxed); }
+
+    // 「这条消息是否触发阈值」的唯一回答：基类给出请求值，投递路径决定何时执行。
+    // 同步与异步因此不再各自折算一次阈值（旧实现一处内联比较、一处折成 bool）。
+    auto flush_request(Level msg_level) const -> std::optional<FlushRequest> {
+        if (msg_level < flush_level()) {
+            return std::nullopt;
+        }
+        return FlushRequest{.level = msg_level};
+    }
 
     // 为所有 sink 设置 pattern（扇出）。
     auto set_pattern(std::string_view pattern) -> void { sinks_.set_pattern(pattern); }
@@ -105,9 +122,10 @@ protected:
     // 写入路径的入口：同步直写，或异步带失败回调。
     auto sink_set() -> detail::SinkSet& { return sinks_; }
 
-    // 消息构造点的取时：由创建期选定的时钟给出一份 Timestamp。
-    // 同步路径在调用线程、异步路径在生产者线程调用，时钟实现必须线程安全。
-    auto current_time() -> Timestamp { return clock_->now(); }
+    // 取时的来源，而不是取时结果：同步路径把时钟交给 Message，只有真正读时间戳的
+    // formatter 才会触发一次读取；异步路径在生产者线程立即读一次（见 OwnedMessage）。
+    // 时钟实现必须线程安全，且活过所有引用它的消息。
+    auto current_clock() const -> TimestampClock* { return clock_.get(); }
 
 private:
     auto self() -> Derived& { return static_cast<Derived&>(*this); }

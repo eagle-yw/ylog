@@ -237,3 +237,42 @@ TEST(RegistryAsyncTest, HandlesOutliveDropUntilLastRelease) {
     logger.reset();
     EXPECT_EQ(view.snapshot().size(), 2u);
 }
+
+// 控制面收成一条 interface：set_level / flush_all / set_pattern 对两种组件各走一圈，
+// 不再为每种操作写一遍 if/else 与两份列表。
+TEST(RegistryTest, ControlSurfaceCoversBothComponentTypes) {
+    auto& registry = ylog::Registry::instance();
+    auto sync = registry.create(ylog::LoggerConfig{
+        .name = "control-sync", .sinks = ylog::make_sinks(ylog::AnySink{ylog::NullSink{}, "%v"})});
+    auto async = registry.create_async(
+        "control-async",
+        ylog::AsyncLoggerConfig{.sinks = ylog::make_sinks(ylog::AnySink{ylog::NullSink{}, "%v"})});
+
+    registry.set_level(ylog::Level::Warning);
+    EXPECT_EQ(sync->level(), ylog::Level::Warning);
+    EXPECT_EQ(async->level(), ylog::Level::Warning);
+
+    registry.set_pattern("%l:%v");
+    EXPECT_EQ(sync->sink_pattern(0), "%l:%v");
+    EXPECT_EQ(async->sink_pattern(0), "%l:%v");
+
+    // flush_all 是屏障：对异步组件也成立（不抛、不阻塞在已停机的组件上）。
+    EXPECT_NO_THROW(registry.flush_all());
+
+    registry.drop_all();
+}
+
+// drop 的后置条件只有一条：表项被摘除。析构与排空归最后一个句柄——这条口径
+// 与 HandlesOutliveDropUntilLastRelease 成对，注释与行为因此一致。
+TEST(RegistryTest, DropOnlyRemovesTheEntry) {
+    auto& registry = ylog::Registry::instance();
+    auto logger = registry.create(ylog::LoggerConfig{.name = "drop-entry"});
+
+    EXPECT_TRUE(registry.drop("drop-entry"));
+    EXPECT_FALSE(registry.contains("drop-entry"));
+    EXPECT_EQ(registry.get("drop-entry"), nullptr);
+
+    // 句柄仍然有效：对象没有随表项一起消失。
+    EXPECT_EQ(logger->name(), "drop-entry");
+    EXPECT_FALSE(registry.drop("drop-entry")) << "已摘除的名字不能再次摘除";
+}

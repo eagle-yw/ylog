@@ -32,18 +32,18 @@ inline auto validate_file_config(FileConfig config) -> FileConfig {
     return config;
 }
 
-// 校验后的 FileConfig 转成 target 的打开配置：FileSink 只提供「不轮转」策略，
-// 失败策略固定 latch。
-inline auto make_file_target_config(FileConfig config) -> file_target_config {
+// 校验后的 FileConfig 转成「策略 + target 配置」：FileSink 只提供「不轮转」策略，
+// 失败策略固定 latch；路径与截断模式归策略，target 只留失败出口。
+inline auto make_file_target(FileConfig config) -> file_target<no_rotation> {
     auto validated = validate_file_config(std::move(config));
-    return file_target_config{
-        .sink_name = "file sink",
-        .path = validated.filename,
-        .truncate = validated.truncate_on_open,
-        .on_config_failure = fail_file_config,
-        .handler = std::move(validated.err_handler),
-        .policy = failure_policy::latch,
-    };
+    return file_target<no_rotation>{
+        file_target_config{
+            .sink_name = "file sink",
+            .on_config_failure = fail_file_config,
+            .handler = std::move(validated.err_handler),
+            .policy = failure_policy::latch,
+        },
+        no_rotation{.path = std::move(validated.filename), .truncate = validated.truncate_on_open}};
 }
 
 }  // namespace detail
@@ -56,8 +56,7 @@ public:
     explicit FileSink(std::string_view filename)
         : FileSink(FileConfig{.filename = std::string(filename)}) {}
 
-    explicit FileSink(FileConfig config)
-        : target_(detail::make_file_target_config(std::move(config)), detail::no_rotation{}) {}
+    explicit FileSink(FileConfig config) : target_(detail::make_file_target(std::move(config))) {}
 
     FileSink(const FileSink&) = delete ("FileSink 独占一条输出流，不可拷贝");
     auto operator=(const FileSink&) -> FileSink& = delete ("FileSink 独占一条输出流，不可拷贝赋值");

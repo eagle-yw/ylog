@@ -668,7 +668,7 @@ TEST(AsyncLoggerTest, TransientSourceLocationIsCopiedForTheWorker) {
         for (auto index = 0; index < 4; ++index) {
             auto file = std::format("dynamic_source_{}.cpp", index);
             auto function = std::format("dynamic_function_{}", index);
-            logger.info(ylog::SourceLocation{file, 42, function}, "b{}", index);
+            logger.info(ylog::SourceLocation::borrowed(file, 42, function), "b{}", index);
         }
     }  // 来源字符串在这里销毁，worker 尚未处理这些消息
 
@@ -1089,14 +1089,22 @@ struct OrderedGatedSink {
 
 }  // namespace
 
-// 同步泵：start_worker == false 时由调用线程驱动，溢出、边界冻结与 flush 顺序
-// 都是单线程断言，不再依赖 sleep 轮询。
-TEST(AsyncLoggerSyncPumpTest, PumpDeliversBacklogInOrderThenFlushes) {
+// 生产类型不再携带「谁来消费」的模式位：pump() 与 start_worker 都已从 AsyncLogger
+// 的公开面消失，第二个消费者只可能经 ManualPumpLogger（诊断接缝）构造。
+template <typename T>
+concept HasPump = requires(T& logger) { logger.pump(); };
+static_assert(!HasPump<ylog::AsyncLogger>);
+static_assert(HasPump<ylog::ManualPumpLogger>);
+
+// 调用线程消费 adapter：ManualPumpLogger 与 AsyncLogger 共用队列与投递实现，
+// 只把「谁消费」换成调用线程，因此溢出、边界冻结与 flush 顺序都是单线程断言，
+// 不再依赖 sleep 轮询，生产类型也不必带一个模式位。
+TEST(ManualPumpLoggerTest, PumpDeliversBacklogInOrderThenFlushes) {
     auto state = std::make_shared<OrderedGatedSink::State>();
-    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+    auto logger = ylog::ManualPumpLogger(ylog::AsyncLoggerConfig{
         .name = "sync-pump-order",
         .sinks = ylog::make_sinks(ylog::AnySink{OrderedGatedSink{state}, "%v"}),
-        .start_worker = false,
+
     });
 
     logger.info({}, "first");
@@ -1108,16 +1116,15 @@ TEST(AsyncLoggerSyncPumpTest, PumpDeliversBacklogInOrderThenFlushes) {
               (std::vector<std::string>{"write:first\n", "write:second\n", "flush"}));
 }
 
-TEST(AsyncLoggerSyncPumpTest, OverrunOldestReportsEvictedText) {
+TEST(ManualPumpLoggerTest, OverrunOldestReportsEvictedText) {
     auto reports = ErrorReports{std::make_shared<ErrorReports::State>()};
     auto out = std::string{};
-    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+    auto logger = ylog::ManualPumpLogger(ylog::AsyncLoggerConfig{
         .name = "sync-pump-overrun",
         .queue_capacity = 2,
         .overflow_policy = ylog::OverflowPolicy::OverrunOldest,
         .err_handler = reports.handler(),
         .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, "%v"}),
-        .start_worker = false,
     });
 
     logger.info({}, "a");
@@ -1132,16 +1139,15 @@ TEST(AsyncLoggerSyncPumpTest, OverrunOldestReportsEvictedText) {
     EXPECT_EQ(out, "b\nc\n");
 }
 
-TEST(AsyncLoggerSyncPumpTest, DiscardNewReportsRejectedText) {
+TEST(ManualPumpLoggerTest, DiscardNewReportsRejectedText) {
     auto reports = ErrorReports{std::make_shared<ErrorReports::State>()};
     auto out = std::string{};
-    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+    auto logger = ylog::ManualPumpLogger(ylog::AsyncLoggerConfig{
         .name = "sync-pump-discard",
         .queue_capacity = 2,
         .overflow_policy = ylog::OverflowPolicy::DiscardNew,
         .err_handler = reports.handler(),
         .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, "%v"}),
-        .start_worker = false,
     });
 
     logger.info({}, "a");
@@ -1159,14 +1165,14 @@ TEST(AsyncLoggerSyncPumpTest, DiscardNewReportsRejectedText) {
 // 重入边界：丢弃上报的 err_handler 在同一调用线程再次 log()。内层与被丢弃的消息
 // 共用线程局部 staging，但已入队的文本早已 swap 进槽位，因此队列中消息的内容不受
 // 影响；递归只允许一层，由测试里的原子守卫截断。
-TEST(AsyncLoggerSyncPumpTest, ReentrantLogFromLossHandlerLeavesQueuedTextIntact) {
+TEST(ManualPumpLoggerTest, ReentrantLogFromLossHandlerLeavesQueuedTextIntact) {
     auto reports = ErrorReports{std::make_shared<ErrorReports::State>()};
     auto out = std::string{};
     auto reentered = std::make_shared<std::atomic<bool>>(false);
-    auto* logger_ptr = static_cast<ylog::AsyncLogger*>(nullptr);
+    auto* logger_ptr = static_cast<ylog::ManualPumpLogger*>(nullptr);
     auto record = reports.handler();
 
-    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+    auto logger = ylog::ManualPumpLogger(ylog::AsyncLoggerConfig{
         .name = "sync-pump-reentrant",
         .queue_capacity = 1,
         .overflow_policy = ylog::OverflowPolicy::DiscardNew,
@@ -1178,7 +1184,6 @@ TEST(AsyncLoggerSyncPumpTest, ReentrantLogFromLossHandlerLeavesQueuedTextIntact)
                 }
             },
         .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, "%v"}),
-        .start_worker = false,
     });
     logger_ptr = &logger;
 
@@ -1193,12 +1198,12 @@ TEST(AsyncLoggerSyncPumpTest, ReentrantLogFromLossHandlerLeavesQueuedTextIntact)
     EXPECT_NE(lost[1].find("inner"), std::string::npos);
 }
 
-TEST(AsyncLoggerSyncPumpTest, FlushOnTargetIsFrozenWithoutWorker) {
+TEST(ManualPumpLoggerTest, FlushOnTargetIsFrozenWithoutWorker) {
     auto state = std::make_shared<OrderedGatedSink::State>();
-    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+    auto logger = ylog::ManualPumpLogger(ylog::AsyncLoggerConfig{
         .name = "sync-pump-flush-on",
         .sinks = ylog::make_sinks(ylog::AnySink{OrderedGatedSink{state}, "%v"}),
-        .start_worker = false,
+
     });
     logger.flush_on(ylog::Level::Error);
 

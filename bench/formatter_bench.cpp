@@ -20,7 +20,7 @@ void bench_formatter(benchmark::State& state, std::string pattern) {
     dest.reserve(256);
 
     // 与 spdlog 一致：消息只构造一次，循环里只付格式化成本。
-    auto location = ylog::SourceLocation{"a/b/c/d/myfile.cpp", 123, "some_func()"};
+    auto location = ylog::SourceLocation::stable("a/b/c/d/myfile.cpp", 123, "some_func()");
     auto message = ylog::Message{
         ylog::Level::Info, "logger-name", location,
         "Hello. This is some message with length of 80                                   ",
