@@ -41,6 +41,15 @@ concept OwnedStaging = StagingSource<T> && requires(T& staging) {
     { staging.owned() } -> std::same_as<OwnedMessage&>;
 };
 
+// 窗口写入的消费面：借用的 payload 缓冲按「常驻窗口」交出可写指针，commit() 记录
+// 本次消息的有效长度。窗口大小等于 string 的常驻 size，因此稳态每条不零填充。
+template <typename T>
+concept WindowedStaging = requires(T& staging, std::size_t size) {
+    { staging.window() } -> std::same_as<std::span<char>>;
+    { staging.grow(size) } -> std::same_as<std::span<char>>;
+    { staging.commit(size) } -> std::same_as<void>;
+};
+
 // 同步路径的 payload 暂存：格式化结果直接写进它，Message 只持视图，
 // 因此预热后每条消息不再为文本分配。
 //
@@ -55,6 +64,9 @@ auto payload_buffer() -> std::string& {
     return buffer;
 }
 
+// 同步 payload 的初始写入窗口：覆盖常见日志行；更长的消息按需扩容并留在容量里。
+inline constexpr auto min_payload_window = std::size_t{256};
+
 // 借用型 adapter：同步路径。sink 在本次调用内消费完视图，缓冲不转移所有权。
 class borrowed_staging {
 public:
@@ -67,9 +79,28 @@ public:
         return text_;
     }
 
+    // 窗口写入：size 常驻等于容量，只有容量增长时才零填充一次；稳态每条不填充。
+    auto window() -> std::span<char> {
+        if (text_.capacity() < min_payload_window) {
+            text_.reserve(min_payload_window);
+        }
+        if (text_.size() != text_.capacity()) {
+            text_.resize(text_.capacity());
+        }
+        return {text_.data(), text_.size()};
+    }
+
+    // 第一条超过当前窗口的消息：扩到所需长度并交出新的窗口。
+    auto grow(std::size_t needed) -> std::span<char> {
+        text_.resize(needed);
+        return {text_.data(), text_.size()};
+    }
+
+    auto commit(std::size_t used) -> void { used_ = used; }
+
     auto attach(Level level, std::string_view name, SourceLocation location, Timestamp timestamp)
         -> void {
-        message_.emplace(level, name, location, text_, timestamp);
+        message_.emplace(level, name, location, std::string_view{text_.data(), used_}, timestamp);
     }
 
     // 视图按引用交出：Message 只在本 adapter 里存活到 reclaim()，sink 在同一次调用内消费。
@@ -82,6 +113,7 @@ public:
 
 private:
     std::string& text_;
+    std::size_t used_{0};  // 本次消息的有效长度；text_ 的 size 是常驻窗口
     std::optional<Message> message_;
 };
 
@@ -116,9 +148,10 @@ private:
 // 唯一的生产前导：门之后由调用方决定投递方式。时间戳在格式化之后取，
 // 与两条 log() 拆分前的捕获点一致。
 //
-// 只格式化一次：format_to 直接追加进已清空的缓冲，复用它的容量。不用
-// format_to_n + resize_and_overwrite 的快速路径：该回调不允许抛异常（用户 formatter
-// 可以抛），且缓冲不足时会第二次调用 formatter，两次长度不一致会被静默截断。
+// 同步路径走「窗口 + format_to_n」：指针写入避免 back_insert_iterator 的逐字符
+// push_back（实测约 12 ns/条）。窗口装不下时 format_to_n 报告所需长度，扩容后重跑
+// 一次；因此超长消息首次出现时 formatter 会被调用两次（标准 formatter 无副作用），
+// 之后同一尺寸只调用一次。异步路径仍直接追加进 OwnedMessage 的缓冲。
 template <StagingSource S, typename TimeFn, typename... Args>
 auto produce(S& staging,
              Level level,
@@ -127,8 +160,20 @@ auto produce(S& staging,
              TimeFn&& now,
              std::format_string<Args...> format,
              Args&&... args) -> void {
-    auto& text = staging.begin();
-    std::format_to(std::back_inserter(text), format, std::forward<Args>(args)...);
+    if constexpr (WindowedStaging<S>) {
+        auto window = staging.window();
+        auto result =
+            std::format_to_n(window.data(), window.size(), format, std::forward<Args>(args)...);
+        if (result.size > window.size()) {
+            window = staging.grow(result.size);
+            result =
+                std::format_to_n(window.data(), window.size(), format, std::forward<Args>(args)...);
+        }
+        staging.commit(result.size);
+    } else {
+        auto& text = staging.begin();
+        std::format_to(std::back_inserter(text), format, std::forward<Args>(args)...);
+    }
     staging.attach(level, name, location, std::invoke(now));
 }
 

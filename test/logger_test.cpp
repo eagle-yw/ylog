@@ -318,8 +318,10 @@ TEST(LoggerTest, LongMessageGrowsTheSharedPayloadBufferWithoutTruncation) {
 
     logger.info({}, "{}", first);
     logger.info({}, "{}", second);
+    // 长消息之后再来一条短消息：常驻窗口的尾部不能漏进下一行。
+    logger.info({}, "tail");
 
-    EXPECT_EQ(out, first + "\n" + second + "\n");
+    EXPECT_EQ(out, first + "\n" + second + "\ntail\n");
 }
 
 namespace {
