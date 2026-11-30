@@ -101,8 +101,7 @@ struct rotating_strategy {
     }
 
     auto on_opened(const rotation_plan& plan) -> void {
-        state->current_size =
-            plan.truncate_on_open ? 0 : file_size_or_zero(plan.next_path);
+        state->current_size = plan.truncate_on_open ? 0 : file_size_or_zero(plan.next_path);
     }
 
     auto on_written(std::size_t bytes) -> void { state->current_size += bytes; }
@@ -120,15 +119,16 @@ export class RotatingFileSink {
 public:
     explicit RotatingFileSink(RotatingFileConfig config)
         : state_(detail::make_rotating_state(std::move(config))),
-          target_(detail::file_target_config{
-                       .sink_name = detail::rotating_sink_name,
-                       .path = state_.config.filename,
-                       .truncate = state_.config.truncate_on_open,
-                       .on_config_failure = detail::fail_rotating_config,
-                       .handler = state_.config.err_handler,
-                       .policy = detail::failure_policy::every,
-                   },
-                   detail::rotating_strategy{&state_}) {
+          target_(
+              detail::file_target_config{
+                  .sink_name = detail::rotating_sink_name,
+                  .path = state_.config.filename,
+                  .truncate = state_.config.truncate_on_open,
+                  .on_config_failure = detail::fail_rotating_config,
+                  .handler = state_.config.err_handler,
+                  .policy = detail::failure_policy::every,
+              },
+              detail::rotating_strategy{&state_}) {
         // 大小在流打开之后测量：truncate_on_open 时旧内容已清空。
         state_.current_size = detail::file_size_or_zero(state_.config.filename);
         if (state_.config.rotate_on_open && state_.current_size > state_.config.max_size) {

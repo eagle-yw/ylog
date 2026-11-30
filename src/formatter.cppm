@@ -247,8 +247,7 @@ private:
 // 固定字面量（含 %% 与未知 flag）。与 spdlog 一致，不受 padding 影响。
 class literal_formatter final : public flag_formatter {
 public:
-    explicit literal_formatter(std::string text)
-        : text_(std::move(text)) {}
+    explicit literal_formatter(std::string text) : text_(std::move(text)) {}
 
 private:
     auto format_value(const Message&, render_context&, std::string& dest) const -> void override {
@@ -406,8 +405,7 @@ inline auto ampm(const std::tm& time) -> std::string_view {
 // `%c`：Thu Nov 18 10:20:30 2026，日不补零。
 class c_formatter final : public flag_formatter {
 public:
-    explicit c_formatter(padding_info info)
-        : flag_formatter(info, 24) {}
+    explicit c_formatter(padding_info info) : flag_formatter(info, 24) {}
 
 private:
     auto format_value(const Message&, render_context& ctx, std::string& dest) const
@@ -431,8 +429,7 @@ private:
 // `%D`/`%x`：MM/DD/YY。
 class date_formatter final : public flag_formatter {
 public:
-    explicit date_formatter(padding_info info)
-        : flag_formatter(info, 8) {}
+    explicit date_formatter(padding_info info) : flag_formatter(info, 8) {}
 
 private:
     auto format_value(const Message&, render_context& ctx, std::string& dest) const
@@ -448,8 +445,7 @@ private:
 // `%p`：AM/PM。
 class ampm_formatter final : public flag_formatter {
 public:
-    explicit ampm_formatter(padding_info info)
-        : flag_formatter(info, 2) {}
+    explicit ampm_formatter(padding_info info) : flag_formatter(info, 2) {}
 
 private:
     auto format_value(const Message&, render_context& ctx, std::string& dest) const
@@ -461,8 +457,7 @@ private:
 // `%r`：hh:mm:ss AM/PM。
 class clock12_formatter final : public flag_formatter {
 public:
-    explicit clock12_formatter(padding_info info)
-        : flag_formatter(info, 11) {}
+    explicit clock12_formatter(padding_info info) : flag_formatter(info, 11) {}
 
 private:
     auto format_value(const Message&, render_context& ctx, std::string& dest) const
@@ -480,8 +475,7 @@ private:
 // `%R`：HH:MM。
 class clock_hm_formatter final : public flag_formatter {
 public:
-    explicit clock_hm_formatter(padding_info info)
-        : flag_formatter(info, 5) {}
+    explicit clock_hm_formatter(padding_info info) : flag_formatter(info, 5) {}
 
 private:
     auto format_value(const Message&, render_context& ctx, std::string& dest) const
@@ -495,8 +489,7 @@ private:
 // `%T`/`%X`：HH:MM:SS。
 class clock_hms_formatter final : public flag_formatter {
 public:
-    explicit clock_hms_formatter(padding_info info)
-        : flag_formatter(info, 8) {}
+    explicit clock_hms_formatter(padding_info info) : flag_formatter(info, 8) {}
 
 private:
     auto format_value(const Message&, render_context& ctx, std::string& dest) const
@@ -518,8 +511,7 @@ private:
 // `%z`：±HH:MM 的 UTC 偏移。
 class timezone_formatter final : public flag_formatter {
 public:
-    explicit timezone_formatter(padding_info info)
-        : flag_formatter(info, 6) {}
+    explicit timezone_formatter(padding_info info) : flag_formatter(info, 6) {}
 
 private:
     auto format_value(const Message&, render_context& ctx, std::string& dest) const
@@ -541,8 +533,7 @@ private:
 template <int width>
 class fraction_formatter final : public flag_formatter {
 public:
-    explicit fraction_formatter(padding_info info)
-        : flag_formatter(info) {}
+    explicit fraction_formatter(padding_info info) : flag_formatter(info) {}
 
 private:
     auto format_value(const Message& msg, render_context&, std::string& dest) const
@@ -570,8 +561,7 @@ private:
 // `%E`：epoch 起的整秒数。
 class epoch_formatter final : public flag_formatter {
 public:
-    explicit epoch_formatter(padding_info info)
-        : flag_formatter(info, 10) {}
+    explicit epoch_formatter(padding_info info) : flag_formatter(info, 10) {}
 
 private:
     auto format_value(const Message& msg, render_context&, std::string& dest) const
@@ -977,8 +967,7 @@ private:
 template <PatternFlag T>
 class custom_flag_holder_model final : public custom_flag_holder {
 public:
-    explicit custom_flag_holder_model(T handler)
-        : handler_(std::move(handler)) {}
+    explicit custom_flag_holder_model(T handler) : handler_(std::move(handler)) {}
 
     auto clone() const -> std::unique_ptr<custom_flag_holder> override {
         return std::make_unique<custom_flag_holder_model>(handler_);

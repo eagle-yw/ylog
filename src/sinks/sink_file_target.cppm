@@ -44,8 +44,11 @@ struct no_rotation {
 class file_target_base {
 protected:
     explicit file_target_base(file_target_config config)
-        : stream_(file_stream::open(config.sink_name, config.path, config.truncate,
-                                    config.on_config_failure, std::move(config.handler),
+        : stream_(file_stream::open(config.sink_name,
+                                    config.path,
+                                    config.truncate,
+                                    config.on_config_failure,
+                                    std::move(config.handler),
                                     config.policy)) {}
 
 public:
@@ -78,14 +81,15 @@ template <typename Strategy>
 class file_target final : private file_target_base {
 public:
     file_target(file_target_config config, Strategy strategy)
-        : file_target_base(std::move(config)), strategy_(std::move(strategy)) {
-        static_assert(requires(Strategy& candidate, std::size_t incoming,
-                               const rotation_plan& plan) {
-            { candidate.should_rotate(incoming) } -> std::same_as<bool>;
-            { candidate.prepare_rotation() } -> std::same_as<rotation_plan>;
-            candidate.on_opened(plan);
-            candidate.on_written(incoming);
-        });
+        : file_target_base(std::move(config)),
+          strategy_(std::move(strategy)) {
+        static_assert(
+            requires(Strategy& candidate, std::size_t incoming, const rotation_plan& plan) {
+                { candidate.should_rotate(incoming) } -> std::same_as<bool>;
+                { candidate.prepare_rotation() } -> std::same_as<rotation_plan>;
+                candidate.on_opened(plan);
+                candidate.on_written(incoming);
+            });
     }
 
     auto write(std::string_view line) -> void {

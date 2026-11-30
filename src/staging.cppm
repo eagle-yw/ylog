@@ -22,11 +22,8 @@ namespace detail {
 
 // 生产端协议：两条路径共有，produce 只需要这两个动作。
 template <typename T>
-concept StagingSource = requires(T& staging,
-                                 Level level,
-                                 std::string_view name,
-                                 SourceLocation location,
-                                 Timestamp timestamp) {
+concept StagingSource = requires(
+    T& staging, Level level, std::string_view name, SourceLocation location, Timestamp timestamp) {
     { staging.begin() } -> std::same_as<std::string&>;
     { staging.attach(level, name, location, timestamp) } -> std::same_as<void>;
 };
@@ -70,10 +67,8 @@ public:
         return text_;
     }
 
-    auto attach(Level level,
-                std::string_view name,
-                SourceLocation location,
-                Timestamp timestamp) -> void {
+    auto attach(Level level, std::string_view name, SourceLocation location, Timestamp timestamp)
+        -> void {
         message_.emplace(level, name, location, text_, timestamp);
     }
 
@@ -105,10 +100,8 @@ public:
 
     auto begin() -> std::string& { return message_.begin(); }
 
-    auto attach(Level level,
-                std::string_view name,
-                SourceLocation location,
-                Timestamp timestamp) -> void {
+    auto attach(Level level, std::string_view name, SourceLocation location, Timestamp timestamp)
+        -> void {
         message_.attach(Message(level, name, location, {}, timestamp));
     }
 

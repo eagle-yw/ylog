@@ -35,12 +35,11 @@ namespace {
 
 // 依赖上下文的探测：非模板的 requires-expression 在成员不存在时是硬错误。
 template <typename T>
-concept HasOwnerRebase = requires(const T& message,
-                                  std::string_view text,
-                                  ylog::SourceLocation location) {
-    message.with_text(text);
-    message.with_location(location);
-};
+concept HasOwnerRebase =
+    requires(const T& message, std::string_view text, ylog::SourceLocation location) {
+        message.with_text(text);
+        message.with_location(location);
+    };
 
 }  // namespace
 
@@ -368,8 +367,8 @@ struct std::formatter<ExplodingValue> {
     }
 
     template <typename FormatContext>
-    auto format(const ExplodingValue&, FormatContext& context) const
-        -> typename FormatContext::iterator {
+    auto format(const ExplodingValue&, FormatContext& context) const ->
+        typename FormatContext::iterator {
         (void)std::format_to(context.out(), "partial");
         throw std::runtime_error("argument formatter boom");
     }

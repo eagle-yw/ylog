@@ -67,8 +67,7 @@ TEST(AnySinkColorTest, MalformedRangeIsIgnored) {
     struct RangeFormatter final : ylog::Formatter {
         ylog::ColorRange range;
 
-        explicit RangeFormatter(ylog::ColorRange marked)
-            : range(marked) {}
+        explicit RangeFormatter(ylog::ColorRange marked) : range(marked) {}
 
         auto format(const ylog::Message&, std::string& dest) -> ylog::ColorRange override {
             dest.append("abcdef\n");
@@ -80,7 +79,8 @@ TEST(AnySinkColorTest, MalformedRangeIsIgnored) {
         auto pattern() const -> std::string_view override { return ""; }
     };
 
-    for (auto range : {ylog::ColorRange{.start = 4, .end = 1}, ylog::ColorRange{.start = 0, .end = 99}}) {
+    for (auto range :
+         {ylog::ColorRange{.start = 4, .end = 1}, ylog::ColorRange{.start = 0, .end = 99}}) {
         auto out = std::string{};
         auto any = ylog::AnySink(ColoringCaptureSink{&out, ylog::ColorMode::Always},
                                  std::make_unique<RangeFormatter>(range));

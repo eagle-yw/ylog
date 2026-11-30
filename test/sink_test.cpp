@@ -149,4 +149,3 @@ TEST(SinkConcurrencyTest, ConcurrentWritesKeepEveryLineIntact) {
     }
     EXPECT_EQ(seen.size(), static_cast<std::size_t>(thread_count) * per_thread);
 }
-

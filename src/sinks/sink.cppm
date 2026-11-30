@@ -185,8 +185,7 @@ private:
 
     template <Sink T>
     struct Model final : Concept {
-        explicit Model(T sink)
-            : sink_(std::move(sink)) {}
+        explicit Model(T sink) : sink_(std::move(sink)) {}
         auto write(std::string_view line) -> void override { sink_.write(line); }
         auto flush() -> void override {
             if constexpr (detail::sink_traits<T>::has_flush) {

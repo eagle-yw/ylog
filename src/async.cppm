@@ -182,8 +182,9 @@ public:
         // 文本与元信息写进线程局部 staging，入队时与槽位互换缓冲。
         // 重入契约见 :staging。
         auto staging = detail::owned_staging{};
-        detail::produce(staging, level, name(), location, [this] { return current_time(); },
-                        format, std::forward<Args>(args)...);
+        detail::produce(
+            staging, level, name(), location, [this] { return current_time(); }, format,
+            std::forward<Args>(args)...);
         // Flush 阈值在入队前折算：入队成功后由队列把屏障目标推到这一条。
         auto reached_flush_level = level >= flush_level();
         auto admitted = queue_.admit(staging.owned(), reached_flush_level);

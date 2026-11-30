@@ -12,8 +12,7 @@ namespace ylog {
 export class RingBufferStore {
 public:
     // 容量在构造期固定：运行期改容量会让「最近 n 条」的语义随时漂移。
-    explicit RingBufferStore(std::size_t capacity)
-        : capacity_(capacity) {
+    explicit RingBufferStore(std::size_t capacity) : capacity_(capacity) {
         if (capacity_ == 0) {
             ylog::detail::errors::fail_config<std::invalid_argument>(
                 "RingBufferStore: capacity must be greater than 0");
@@ -56,8 +55,7 @@ private:
 // 没有 I/O，因此不配 err_handler。
 export class RingBufferSink {
 public:
-    explicit RingBufferSink(RingBufferStore& store)
-        : store_(&store) {}
+    explicit RingBufferSink(RingBufferStore& store) : store_(&store) {}
 
     auto write(std::string_view line) -> void { store_->push(line); }
 

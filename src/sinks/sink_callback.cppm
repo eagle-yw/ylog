@@ -20,8 +20,7 @@ export struct CallbackConfig {
 // 上报，logger 的其它 sink 与后续日志不受影响。
 export class CallbackSink {
 public:
-    explicit CallbackSink(CallbackConfig config)
-        : config_(std::move(config)) {
+    explicit CallbackSink(CallbackConfig config) : config_(std::move(config)) {
         if (!config_.fn) {
             ylog::detail::errors::fail_config<std::invalid_argument>(
                 "CallbackSink: fn must not be empty");

@@ -25,7 +25,8 @@ export struct LoggerConfig {
 export class Logger : public BasicLogger<Logger> {
 public:
     explicit Logger(LoggerConfig config)
-        : BasicLogger(std::move(config.name), config.level, std::move(config.sinks), config.clock) {}
+        : BasicLogger(std::move(config.name), config.level, std::move(config.sinks), config.clock) {
+    }
 
     auto flush() -> void { sink_set().flush(); }
 
@@ -42,8 +43,9 @@ public:
         // 文本写进线程局部 payload，Message 只借用它：sink 集合同步消费完才返回，
         // 视图不会活过本次调用。重入契约见 :staging。
         auto staging = detail::borrowed_staging{};
-        detail::produce(staging, level, name(), location, [this] { return current_time(); },
-                        format, std::forward<Args>(args)...);
+        detail::produce(
+            staging, level, name(), location, [this] { return current_time(); }, format,
+            std::forward<Args>(args)...);
         sink_set().write(staging.view());
         staging.reclaim();
         // flush_on：同步路径在写出后立刻落盘；flush 失败照常向调用方抛出。

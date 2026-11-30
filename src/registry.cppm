@@ -52,8 +52,7 @@ public:
     auto create(LoggerConfig config) -> std::shared_ptr<Logger> {
         if (DefaultSlot::is_reserved(config.name)) {
             ylog::detail::errors::fail_config<std::invalid_argument>(
-                std::format("{} 是保留名，只能经 Registry::default_logger() 获得",
-                            config.name));
+                std::format("{} 是保留名，只能经 Registry::default_logger() 获得", config.name));
         }
         std::lock_guard lock(mutex_);
         auto name = config.name;

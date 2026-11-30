@@ -263,8 +263,7 @@ int main(int argc, char* argv[]) {
             throw std::runtime_error{"线程数与迭代次数必须大于 0"};
         }
         if (options.queue_capacity == 0 || options.queue_capacity > max_queue_capacity) {
-            throw std::runtime_error{
-                std::format("队列容量须在 1..{} 之间", max_queue_capacity)};
+            throw std::runtime_error{std::format("队列容量须在 1..{} 之间", max_queue_capacity)};
         }
 
         bench::prepare_directory(bench_directory);

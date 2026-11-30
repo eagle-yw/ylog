@@ -11,8 +11,7 @@ namespace ylog::detail {
 // 调用方必须保证源比本对象（进而比 logger）活得久；这里不延长其生命周期。
 class UserClock final : public TimestampClock {
 public:
-    explicit UserClock(UserClockSource& source)
-        : source_(source) {}
+    explicit UserClock(UserClockSource& source) : source_(source) {}
 
     auto now() -> Timestamp override {
         auto nanoseconds = static_cast<std::int64_t>(source_.now());

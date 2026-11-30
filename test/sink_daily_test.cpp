@@ -213,9 +213,7 @@ TEST(DailyFileSinkTest, ReopenFailureKeepsStateAndRetriesNextWrite) {
     auto config = ylog::DailyFileConfig{};
     config.filename = (directory / "app.log").string();
     config.clock = [now] { return *now; };
-    config.err_handler = [&reported](std::string_view message) {
-        reported.emplace_back(message);
-    };
+    config.err_handler = [&reported](std::string_view message) { reported.emplace_back(message); };
 
     auto sink = ylog::DailyFileSink(config);
     sink.write("day1\n");

@@ -147,15 +147,16 @@ export class DailyFileSink {
 public:
     explicit DailyFileSink(DailyFileConfig config)
         : state_(detail::make_daily_state(std::move(config))),
-          target_(detail::file_target_config{
-                      .sink_name = detail::daily_sink_name,
-                      .path = state_.initial_path,
-                      .truncate = state_.config.truncate_on_open,
-                      .on_config_failure = detail::fail_daily_config,
-                      .handler = state_.config.err_handler,
-                      .policy = detail::failure_policy::every,
-                  },
-                  detail::daily_strategy{&state_}) {}
+          target_(
+              detail::file_target_config{
+                  .sink_name = detail::daily_sink_name,
+                  .path = state_.initial_path,
+                  .truncate = state_.config.truncate_on_open,
+                  .on_config_failure = detail::fail_daily_config,
+                  .handler = state_.config.err_handler,
+                  .policy = detail::failure_policy::every,
+              },
+              detail::daily_strategy{&state_}) {}
 
     DailyFileSink(const DailyFileSink&) = delete;
     auto operator=(const DailyFileSink&) -> DailyFileSink& = delete;

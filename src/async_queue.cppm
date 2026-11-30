@@ -200,8 +200,8 @@ private:
                       Deliver& deliver,
                       Flush& flush_sinks,
                       bool wait_when_empty) -> bool {
-        auto work = wait_when_empty ? std::optional<Work>{next_work(batch)}
-                                    : next_work_impl(batch, false);
+        auto work =
+            wait_when_empty ? std::optional<Work>{next_work(batch)} : next_work_impl(batch, false);
         if (!work) {
             return false;
         }

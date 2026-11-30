@@ -17,8 +17,7 @@ export struct StdoutConfig {
 // 写与失败上报复用 OstreamSink：Automatic 因此按 isatty(stdout) 在配置期定型。
 export class StdoutSink {
 public:
-    StdoutSink()
-        : StdoutSink(StdoutConfig{}) {}
+    StdoutSink() : StdoutSink(StdoutConfig{}) {}
 
     explicit StdoutSink(StdoutConfig config)
         : sink_(OstreamConfig{.stream = &std::cout,

@@ -189,7 +189,7 @@ TEST(RegistryAsyncTest, FlushAllIsBarrierForAsyncLoggers) {
     auto& registry = ylog::Registry::instance();
     auto logger = registry.create_async(
         "async-flush-all", ylog::AsyncLoggerConfig{.sinks = ylog::make_sinks(ylog::AnySink{
-                                                      ylog::FileSink(path.string()), "%v"})});
+                                                       ylog::FileSink(path.string()), "%v"})});
     logger->info({}, "persisted");
 
     registry.flush_all();
@@ -204,9 +204,8 @@ TEST(RegistryAsyncTest, DropDrainsWithoutExplicitStop) {
     auto view = AsyncRecordingSink{state};
 
     auto& registry = ylog::Registry::instance();
-    registry.create_async("async-drop",
-                          ylog::AsyncLoggerConfig{.sinks = ylog::make_sinks(
-                                                      ylog::AnySink{view, "%v"})});
+    registry.create_async("async-drop", ylog::AsyncLoggerConfig{
+                                            .sinks = ylog::make_sinks(ylog::AnySink{view, "%v"})});
     // 不持有句柄：drop 后表项是最后一个持有者，排空必须在 drop 返回前完成。
     for (int i = 0; i < 100; ++i) {
         registry.get_async("async-drop")->info({}, "line-{}", i);
