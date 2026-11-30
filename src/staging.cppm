@@ -20,11 +20,10 @@ namespace ylog {
 
 namespace detail {
 
-// 生产端协议：两条路径共有，produce 只需要这两个动作。
+// 生产端协议：两条路径共有，produce 只需要这一个动作。
 template <typename T>
 concept StagingSource = requires(
     T& staging, Level level, std::string_view name, SourceLocation location, Timestamp timestamp) {
-    { staging.begin() } -> std::same_as<std::string&>;
     { staging.attach(level, name, location, timestamp) } -> std::same_as<void>;
 };
 
@@ -41,10 +40,10 @@ concept OwnedStaging = StagingSource<T> && requires(T& staging) {
     { staging.owned() } -> std::same_as<OwnedMessage&>;
 };
 
-// 窗口写入的消费面：借用的 payload 缓冲按「常驻窗口」交出可写指针，commit() 记录
-// 本次消息的有效长度。窗口大小等于 string 的常驻 size，因此稳态每条不零填充。
+// 窗口写入的消费面：payload 缓冲按「常驻窗口」交出可写指针，commit() 记录本次消息
+// 的有效长度。窗口大小等于缓冲的常驻 size，因此稳态每条不零填充。
 template <typename T>
-concept WindowedStaging = requires(T& staging, std::size_t size) {
+concept WindowedStaging = StagingSource<T> && requires(T& staging, std::size_t size) {
     { staging.window() } -> std::same_as<std::span<char>>;
     { staging.grow(size) } -> std::same_as<std::span<char>>;
     { staging.commit(size) } -> std::same_as<void>;
@@ -73,11 +72,6 @@ public:
     borrowed_staging() : text_(payload_buffer()) {}
     borrowed_staging(const borrowed_staging&) = delete;
     auto operator=(const borrowed_staging&) -> borrowed_staging& = delete;
-
-    auto begin() -> std::string& {
-        text_.clear();
-        return text_;
-    }
 
     // 窗口写入：size 常驻等于容量，只有容量增长时才零填充一次；稳态每条不填充。
     auto window() -> std::span<char> {
@@ -124,18 +118,22 @@ auto staging_message() -> OwnedMessage& {
 }
 
 // 拥有型 adapter：异步路径。文本与元信息写进线程局部的 OwnedMessage，
-// 入队时由队列与槽位互换缓冲。
+// 入队时由队列与槽位互换缓冲；窗口语义与同步路径一致，长度由 OwnedMessage 携带。
 class owned_staging {
 public:
     owned_staging() : message_(staging_message()) {}
     owned_staging(const owned_staging&) = delete;
     auto operator=(const owned_staging&) -> owned_staging& = delete;
 
-    auto begin() -> std::string& { return message_.begin(); }
+    auto window() -> std::span<char> { return message_.window(min_payload_window); }
+
+    auto grow(std::size_t needed) -> std::span<char> { return message_.grow(needed); }
+
+    auto commit(std::size_t used) -> void { message_.commit(used); }
 
     auto attach(Level level, std::string_view name, SourceLocation location, Timestamp timestamp)
         -> void {
-        message_.attach(Message(level, name, location, {}, timestamp));
+        message_.attach(level, name, location, timestamp);
     }
 
     // 容量回收就是队列的缓冲互换，入队需要拥有型对象本身。
@@ -148,11 +146,11 @@ private:
 // 唯一的生产前导：门之后由调用方决定投递方式。时间戳在格式化之后取，
 // 与两条 log() 拆分前的捕获点一致。
 //
-// 同步路径走「窗口 + format_to_n」：指针写入避免 back_insert_iterator 的逐字符
+// 两条路径都走「窗口 + format_to_n」：指针写入避免 back_insert_iterator 的逐字符
 // push_back（实测约 12 ns/条）。窗口装不下时 format_to_n 报告所需长度，扩容后重跑
 // 一次；因此超长消息首次出现时 formatter 会被调用两次（标准 formatter 无副作用），
-// 之后同一尺寸只调用一次。异步路径仍直接追加进 OwnedMessage 的缓冲。
-template <StagingSource S, typename TimeFn, typename... Args>
+// 之后同一尺寸只调用一次。
+template <WindowedStaging S, typename TimeFn, typename... Args>
 auto produce(S& staging,
              Level level,
              std::string_view name,
@@ -160,20 +158,15 @@ auto produce(S& staging,
              TimeFn&& now,
              std::format_string<Args...> format,
              Args&&... args) -> void {
-    if constexpr (WindowedStaging<S>) {
-        auto window = staging.window();
-        auto result =
+    auto window = staging.window();
+    auto result =
+        std::format_to_n(window.data(), window.size(), format, std::forward<Args>(args)...);
+    if (result.size > window.size()) {
+        window = staging.grow(result.size);
+        result =
             std::format_to_n(window.data(), window.size(), format, std::forward<Args>(args)...);
-        if (result.size > window.size()) {
-            window = staging.grow(result.size);
-            result =
-                std::format_to_n(window.data(), window.size(), format, std::forward<Args>(args)...);
-        }
-        staging.commit(result.size);
-    } else {
-        auto& text = staging.begin();
-        std::format_to(std::back_inserter(text), format, std::forward<Args>(args)...);
     }
+    staging.commit(result.size);
     staging.attach(level, name, location, std::invoke(now));
 }
 

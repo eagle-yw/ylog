@@ -237,9 +237,16 @@ public:
     OwnedMessage() = default;
 
     // 生产者：文本已经写进 text_，这里接上元信息并复制临时来源。
-    auto attach(Message header) -> void {
-        auto location = header.location();
-        fields_.emplace(header.fields());
+    // 直接就地构造 fields，省掉「先构造 Message 再整体拷一次」的中间副本。
+    auto attach(Level level,
+                std::string_view logger_name,
+                const SourceLocation& location,
+                Timestamp timestamp) -> void {
+        fields_.emplace(MessageFields{.level = level,
+                                      .logger_name = logger_name,
+                                      .location = location,
+                                      .timestamp = timestamp,
+                                      .thread_id = ylog::detail::platform::thread_id()});
         if (location.transient()) {
             if (!file_) {
                 file_.emplace();
@@ -255,30 +262,47 @@ public:
         }
     }
 
-    // 生产者：清空并交回可写缓冲，随后由 std::format_to 直接追加。
-    auto begin() -> std::string& {
-        text_.clear();
-        return text_;
+    // 窗口写入：size 常驻等于容量（只有容量增长时零填充一次），
+    // 本次消息的有效长度由 commit() 记录，view() 按它交视图。
+    auto window(std::size_t minimum) -> std::span<char> {
+        if (text_.capacity() < minimum) {
+            text_.reserve(minimum);
+        }
+        if (text_.size() != text_.capacity()) {
+            text_.resize(text_.capacity());
+        }
+        return {text_.data(), text_.size()};
     }
+
+    // 第一条超过窗口的消息：扩到所需长度并交出新的窗口。
+    auto grow(std::size_t needed) -> std::span<char> {
+        text_.resize(needed);
+        return {text_.data(), text_.size()};
+    }
+
+    auto commit(std::size_t used) -> void { text_length_ = used; }
 
     auto swap(OwnedMessage& other) noexcept -> void {
         fields_.swap(other.fields_);
         text_.swap(other.text_);
+        std::swap(text_length_, other.text_length_);
         file_.swap(other.file_);
         function_.swap(other.function_);
     }
 
-    // 投递时的视图：文本指向 text_，来源指向本对象的副本（如有），其余元信息
-    // （含生产者线程 id）原样带回。
+    // 投递时的视图：文本指向 text_ 的有效长度，来源指向本对象的副本（如有），其余
+    // 元信息（含生产者线程 id）原样带回。无临时来源时直接借 fields_ 构造，只拷贝一次。
     auto view() const -> Message {
         assert(fields_);
-        auto fields = *fields_;
-        if (file_ && function_) {
-            // 副本随本对象存活；这里重新构造视图，不保存指向自身成员的 string_view。
-            fields.location = SourceLocation{std::string_view(*file_), fields.location.line(),
-                                             std::string_view(*function_)};
+        auto formatted = std::string_view{text_.data(), text_length_};
+        if (!file_ || !function_) {
+            return Message(*fields_, formatted);
         }
-        return Message(fields, text_);
+        // 副本随本对象存活；这里重新构造视图，不保存指向自身成员的 string_view。
+        auto fields = *fields_;
+        fields.location = SourceLocation{std::string_view(*file_), fields.location.line(),
+                                         std::string_view(*function_)};
+        return Message(fields, formatted);
     }
 
     // 丢弃/覆盖上报用：把文本移出去，丢失路径不再多拷一份。
@@ -286,6 +310,9 @@ public:
         fields_.reset();
         file_.reset();
         function_.reset();
+        // 窗口的 size 是容量，先裁到有效长度再交出，避免把填充字节当成消息。
+        text_.resize(text_length_);
+        text_length_ = 0;
         return std::move(text_);
     }
 
@@ -294,12 +321,14 @@ public:
     auto shrink_if_large() -> void {
         if (text_.capacity() > max_retained_text_capacity) {
             std::string{}.swap(text_);
+            text_length_ = 0;
         }
     }
 
 private:
     std::optional<MessageFields> fields_;
     std::string text_;
+    std::size_t text_length_{0};  // 有效长度；text_ 的 size 是常驻写入窗口
     // 仅当来源借用调用方存储时非空；为空时 view() 直接用 fields 里的静态来源。
     std::optional<std::string> file_;
     std::optional<std::string> function_;
