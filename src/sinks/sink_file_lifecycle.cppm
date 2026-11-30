@@ -144,8 +144,9 @@ public:
     // （大小累加、按日保留）。成功不在这里复位锁存：写入成功可能只是进了缓冲，
     // 真正的恢复判据是 flush 成功。
     auto write(std::string_view line) -> bool {
-        stream_.write(line.data(), static_cast<std::streamsize>(line.size()));
-        if (stream_) {
+        auto size = static_cast<std::streamsize>(line.size());
+        auto written = stream_.rdbuf()->sputn(line.data(), size);
+        if (written == size) {
             return true;
         }
         stream_.clear();

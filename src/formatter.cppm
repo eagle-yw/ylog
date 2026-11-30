@@ -554,7 +554,16 @@ private:
             }
             return result;
         }();
-        append_zero_padded(dest, nanosecond_fraction(msg.timestamp()) / divisor, width);
+        auto value = static_cast<std::uint64_t>(nanosecond_fraction(msg.timestamp()) / divisor);
+        if constexpr (width == 3) {
+            // 毫秒是最常用的小数字段：0..999 直接写三位，省掉 append_int 的
+            // 取模循环与 insert 补零（火焰图里 %e 是 pattern 中最贵的单字段）。
+            dest.push_back(static_cast<char>('0' + (value / 100) % 10));
+            dest.push_back(static_cast<char>('0' + (value / 10) % 10));
+            dest.push_back(static_cast<char>('0' + value % 10));
+            return;
+        }
+        append_zero_padded(dest, static_cast<std::int64_t>(value), width);
     }
 };
 
