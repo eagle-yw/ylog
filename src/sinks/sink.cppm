@@ -105,7 +105,8 @@ public:
     explicit AnySink(T&& sink,
                      std::unique_ptr<Formatter> formatter = std::make_unique<PatternFormatter>())
         : model_(std::make_unique<Model<std::decay_t<T>>>(std::forward<T>(sink))),
-          formatter_(std::move(formatter)) {
+          formatter_(std::move(formatter)),
+          color_mode_(model_->color_mode()) {
         // 空 formatter 会让 write / pattern 空解引用；与 set_formatter 一样在入口拒绝。
         if (!formatter_) {
             ylog::detail::errors::fail_config<std::invalid_argument>(
@@ -124,7 +125,8 @@ public:
     // 移动只在配置期发生（构造 sink 集合时 vector 扩容），锁不参与移动。
     AnySink(AnySink&& other) noexcept
         : model_(std::move(other.model_)),
-          formatter_(std::move(other.formatter_)) {}
+          formatter_(std::move(other.formatter_)),
+          color_mode_(other.color_mode_) {}
 
     // 不提供移动赋值：sink 集合在创建期定型，结构不可变由类型保证，
     // 而不是靠调用方自觉不替换元素。
@@ -140,7 +142,7 @@ public:
         // 文本与颜色区间由同一次 format 交出，不需要第二次调用。
         auto range = formatter_->format(message, scratch);
         // 上色在这里：formatter 只交出区间，sink 只收一行字符串。
-        if (model_->color_mode() != ColorMode::Never) {
+        if (color_mode_ != ColorMode::Never) {
             detail::apply_color(scratch, message.level(), range);
         }
         model_->write(scratch);
@@ -173,7 +175,8 @@ public:
     }
 
     // 底层 sink 声明的颜色模式；没有声明该协议的 sink 视为永不着色。
-    auto color_mode() const -> ColorMode { return model_->color_mode(); }
+    // 颜色模式在 sink 构造期定型（Automatic 已解析成 Never/Always），热路径只读缓存。
+    auto color_mode() const -> ColorMode { return color_mode_; }
 
     // 该 sink 当前 formatter 是否读取时间戳；同步路径据此跳过取时。
     auto needs_timestamp() const -> bool {
@@ -210,6 +213,7 @@ private:
 
     std::unique_ptr<Concept> model_;
     std::unique_ptr<Formatter> formatter_;
+    ColorMode color_mode_;  // 构造期定型，write 热路径不再做虚调用
     mutable std::mutex mutex_;
 };
 

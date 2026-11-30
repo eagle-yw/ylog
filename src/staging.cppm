@@ -31,7 +31,7 @@ concept StagingSource = requires(
 // 借用型 adapter 的消费面：同步 sink 直接消费只读视图，随后归还状态。
 template <typename T>
 concept BorrowedStaging = StagingSource<T> && requires(T& staging) {
-    { staging.view() } -> std::same_as<Message>;
+    { staging.view() } -> std::same_as<const Message&>;
     { staging.reclaim() } -> std::same_as<void>;
 };
 
@@ -72,7 +72,8 @@ public:
         message_.emplace(level, name, location, text_, timestamp);
     }
 
-    auto view() const -> Message {
+    // 视图按引用交出：Message 只在本 adapter 里存活到 reclaim()，sink 在同一次调用内消费。
+    auto view() const -> const Message& {
         assert(message_);
         return *message_;
     }
