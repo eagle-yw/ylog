@@ -73,23 +73,22 @@ inline auto report_io_failure(std::string_view sink,
 using config_failure = void (*)(std::string_view);
 
 // 打开流：递归创建父目录，按 truncate 选 trunc / app，二进制模式。
-// 失败经 error 返回而不是抛——配置期与热路径对同一个失败有两种处置。
+// 失败经 expected 的错误通道返回而不是抛——配置期与热路径对同一个失败有两种处置。
 // 已知偏差（与合并前一致）：父目录建不出来时也报成「打开文件失败」，
 // 路径给的是文件而不是父目录。
-inline auto try_open_stream(const std::filesystem::path& path,
-                            bool truncate,
-                            std::error_code& error) -> std::ofstream {
+inline auto try_open_stream(const std::filesystem::path& path, bool truncate)
+    -> std::expected<std::ofstream, std::error_code> {
     if (auto parent = path.parent_path(); !parent.empty()) {
+        auto error = std::error_code{};
         std::filesystem::create_directories(parent, error);
         if (error) {
-            return {};
+            return std::unexpected(error);
         }
     }
     auto mode = std::ios::out | std::ios::binary | (truncate ? std::ios::trunc : std::ios::app);
     auto stream = std::ofstream(path, mode);
     if (!stream.is_open()) {
-        error = std::make_error_code(std::errc::io_error);
-        return {};
+        return std::unexpected(std::make_error_code(std::errc::io_error));
     }
     return stream;
 }
@@ -108,17 +107,19 @@ public:
                      failure_policy policy) -> file_stream {
         auto result = file_stream(sink, std::move(handler), policy);
         result.path_ = path;
-        auto error = std::error_code{};
-        result.stream_ = try_open_stream(path, truncate, error);
-        if (error) {
+        auto opened = try_open_stream(path, truncate);
+        if (!opened) {
             on_config_failure(
-                std::format("failed to open '{}': {}", path.string(), error.message()));
+                std::format("failed to open '{}': {}", path.string(), opened.error().message()));
+        } else {
+            result.stream_ = std::move(*opened);
         }
         return result;
     }
 
-    file_stream(const file_stream&) = delete;
-    auto operator=(const file_stream&) -> file_stream& = delete;
+    file_stream(const file_stream&) = delete ("file_stream 独占一条流与失败锁存，不可拷贝");
+    auto operator=(const file_stream&)
+        -> file_stream& = delete ("file_stream 独占一条流与失败锁存，不可拷贝赋值");
     file_stream(file_stream&&) noexcept = default;
     auto operator=(file_stream&&) noexcept -> file_stream& = default;
     ~file_stream() = default;
@@ -129,14 +130,16 @@ public:
     auto reopen(const std::filesystem::path& path, bool truncate, std::string_view operation)
         -> bool {
         path_ = path;
-        auto error = std::error_code{};
-        stream_ = try_open_stream(path, truncate, error);
-        if (!error) {
+        // 失败时不改动 stream_：旧流已由调用方 close()，下面的 clear() 会把它恢复成
+        // 「关闭且状态良好」，与重新赋一个空流的结果一致。
+        auto opened = try_open_stream(path, truncate);
+        if (opened) {
+            stream_ = std::move(*opened);
             reporter_.reset();
             return true;
         }
         stream_.clear();
-        report_(operation, error.message());
+        report_(operation, opened.error().message());
         return false;
     }
 

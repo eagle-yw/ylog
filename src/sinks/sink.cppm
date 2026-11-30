@@ -104,7 +104,7 @@ public:
     template <Sink T>
     explicit AnySink(T&& sink,
                      std::unique_ptr<Formatter> formatter = std::make_unique<PatternFormatter>())
-        : model_(std::make_unique<Model<std::decay_t<T>>>(std::forward<T>(sink))),
+        : model_(std::make_unique<Model<std::remove_cvref_t<T>>>(std::forward<T>(sink))),
           formatter_(std::move(formatter)),
           color_mode_(model_->color_mode()) {
         // 空 formatter 会让 write / pattern 空解引用；与 set_formatter 一样在入口拒绝。
@@ -119,8 +119,9 @@ public:
     AnySink(T&& sink, std::string_view pattern)
         : AnySink(std::forward<T>(sink), std::make_unique<PatternFormatter>(pattern)) {}
 
-    AnySink(const AnySink&) = delete;
-    auto operator=(const AnySink&) -> AnySink& = delete;
+    AnySink(const AnySink&) = delete ("sink 集合在创建期定型，AnySink 不可拷贝");
+    auto operator=(const AnySink&)
+        -> AnySink& = delete ("sink 集合在创建期定型，AnySink 不可拷贝赋值");
 
     // 移动只在配置期发生（构造 sink 集合时 vector 扩容），锁不参与移动。
     AnySink(AnySink&& other) noexcept
@@ -130,7 +131,8 @@ public:
 
     // 不提供移动赋值：sink 集合在创建期定型，结构不可变由类型保证，
     // 而不是靠调用方自觉不替换元素。
-    auto operator=(AnySink&& other) noexcept -> AnySink& = delete;
+    auto operator=(AnySink&& other) noexcept
+        -> AnySink& = delete ("sink 集合结构不可变由类型保证，不提供移动赋值");
 
     ~AnySink() = default;
 
@@ -288,16 +290,17 @@ public:
     // 抛 std::runtime_error("") 的适配器当成成功，既不上报又复位失败锁存。
     template <typename OnFailure>
     auto write(const Message& message, OnFailure&& on_failure) -> void {
-        for (auto index = std::size_t{0}; index < sinks_.size(); ++index) {
+        // sinks_ 与 failing_ 等长且同序，逐项配对：前者负责写，后者负责「连续失败只报一次」。
+        for (auto&& [sink, failing] : std::views::zip(sinks_, failing_)) {
             auto failure = std::string{};
             auto delivered = ylog::detail::errors::guard_call(
-                [this, index, &message] { sinks_[index].write(message); },
+                [&sink, &message] { sink.write(message); },
                 [&failure](std::string_view why) { failure = std::string(why); });
             if (delivered) {
-                failing_[index].reset();
+                failing.reset();
                 continue;
             }
-            if (!failing_[index].enter_failure()) {
+            if (!failing.enter_failure()) {
                 continue;
             }
             std::invoke(on_failure, std::string_view(failure));

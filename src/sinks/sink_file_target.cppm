@@ -41,6 +41,17 @@ struct no_rotation {
 //   prepare_rotation()        旧流已关闭、新流未打开时执行设备动作并给出目标
 //   on_opened(plan)           新流打开成功后提交策略状态
 //   on_written(bytes)         写成功后推进计数 / 触发保留清理
+//
+// 用 concept 表达而不是在构造函数体里 static_assert：违反协议时，报错落在
+// file_target 的模板参数上，而不是一个「实例化到一半才发现」的函数体里。
+template <typename T>
+concept RotationStrategy = requires(T& strategy, std::size_t incoming, const rotation_plan& plan) {
+    { strategy.should_rotate(incoming) } -> std::same_as<bool>;
+    { strategy.prepare_rotation() } -> std::same_as<rotation_plan>;
+    strategy.on_opened(plan);
+    strategy.on_written(incoming);
+};
+
 class file_target_base {
 protected:
     explicit file_target_base(file_target_config config)
@@ -52,15 +63,16 @@ protected:
                                     config.policy)) {}
 
 public:
-    file_target_base(const file_target_base&) = delete;
-    auto operator=(const file_target_base&) -> file_target_base& = delete;
+    file_target_base(const file_target_base&) = delete ("target 独占输出流，不可拷贝");
+    auto operator=(const file_target_base&)
+        -> file_target_base& = delete ("target 独占输出流，不可拷贝赋值");
     file_target_base(file_target_base&&) noexcept = default;
     auto operator=(file_target_base&&) noexcept -> file_target_base& = default;
     ~file_target_base() = default;
 
     // 轮转的固定顺序：flush（忽略结果）→ close → 策略动作 → reopen。
     // reopen 失败只上报并返回，下一次写入会再次 should_rotate，重试与提交顺序同源。
-    template <typename Strategy>
+    template <RotationStrategy Strategy>
     auto rotate(Strategy& strategy) -> void {
         stream_.flush("flush before rotate");
         stream_.close();
@@ -77,20 +89,12 @@ private:
     file_stream stream_;
 };
 
-template <typename Strategy>
+template <RotationStrategy Strategy>
 class file_target final : private file_target_base {
 public:
     file_target(file_target_config config, Strategy strategy)
         : file_target_base(std::move(config)),
-          strategy_(std::move(strategy)) {
-        static_assert(
-            requires(Strategy& candidate, std::size_t incoming, const rotation_plan& plan) {
-                { candidate.should_rotate(incoming) } -> std::same_as<bool>;
-                { candidate.prepare_rotation() } -> std::same_as<rotation_plan>;
-                candidate.on_opened(plan);
-                candidate.on_written(incoming);
-            });
-    }
+          strategy_(std::move(strategy)) {}
 
     auto write(std::string_view line) -> void {
         if (strategy_.should_rotate(line.size())) {

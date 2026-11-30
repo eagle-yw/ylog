@@ -69,7 +69,7 @@ public:
           policy_(policy) {
         assert(capacity_ > 0);
         // 容量是 2 的幂时用掩码算下标，否则回退到取模。
-        capacity_is_pow2_ = (capacity_ & (capacity_ - 1)) == 0;
+        capacity_is_pow2_ = std::has_single_bit(capacity_);
         capacity_mask_ = capacity_is_pow2_ ? capacity_ - 1 : 0;
         // 无锁环要求槽位一次成型：每个槽位在自己位置上是「可写」的。
         for (auto index = std::size_t{0}; index < capacity_; ++index) {
@@ -81,10 +81,12 @@ public:
         producer_wake_below_ = std::max<std::size_t>(capacity_ / 2, 1);
     }
 
-    QueueBarrier(const QueueBarrier&) = delete;
-    auto operator=(const QueueBarrier&) -> QueueBarrier& = delete;
-    QueueBarrier(QueueBarrier&&) = delete;
-    auto operator=(QueueBarrier&&) -> QueueBarrier& = delete;
+    QueueBarrier(const QueueBarrier&) = delete ("无锁环槽位一次成型且含原子量，不可拷贝");
+    auto operator=(const QueueBarrier&)
+        -> QueueBarrier& = delete ("无锁环槽位一次成型且含原子量，不可拷贝赋值");
+    QueueBarrier(QueueBarrier&&) = delete ("位置计数器要求地址稳定，等待者持有其引用");
+    auto operator=(QueueBarrier&&)
+        -> QueueBarrier& = delete ("位置计数器要求地址稳定，等待者持有其引用");
 
     ~QueueBarrier() = default;
 
@@ -210,10 +212,11 @@ private:
         }
         switch (work->kind) {
             case Work::Kind::deliver:
-                for (auto index = std::size_t{0}; index < work->count; ++index) {
-                    deliver(batch[index].view());
+                // 本批认领的条目就是 batch 的前 count 个，交给 span 表达这个窗口。
+                for (auto& entry : std::span{batch}.first(work->count)) {
+                    deliver(entry.view());
                     // 长消息不保留容量，避免内存随最大消息放大。
-                    batch[index].shrink_if_large();
+                    entry.shrink_if_large();
                 }
                 return true;
             case Work::Kind::flush:
@@ -223,7 +226,8 @@ private:
             case Work::Kind::finished:
                 return false;
         }
-        return false;
+        // Kind 的枚举值在 switch 里已穷举；走到这里说明新增了枚举值却漏了分支。
+        std::unreachable();
     }
 
     // 工作线程的唯一判定点。返回 flush 时 run() 落盘后调 note_flushed；
@@ -323,8 +327,9 @@ private:
             }
         }
 
-        Inflight(const Inflight&) = delete;
-        auto operator=(const Inflight&) -> Inflight& = delete;
+        Inflight(const Inflight&) = delete ("RAII 计数单元，拷贝会在析构时多减一次");
+        auto operator=(const Inflight&)
+            -> Inflight& = delete ("RAII 计数单元，拷贝会在析构时多减一次");
 
     private:
         QueueBarrier& queue_;

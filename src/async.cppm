@@ -102,10 +102,13 @@ public:
         }
     }
 
-    AsyncLogger(const AsyncLogger&) = delete;
-    auto operator=(const AsyncLogger&) -> AsyncLogger& = delete;
-    AsyncLogger(AsyncLogger&&) = delete;
-    auto operator=(AsyncLogger&&) -> AsyncLogger& = delete;
+    AsyncLogger(const AsyncLogger&) = delete ("AsyncLogger 独占队列与工作线程，不可拷贝");
+    auto operator=(const AsyncLogger&)
+        -> AsyncLogger& = delete ("AsyncLogger 独占队列与工作线程，不可拷贝赋值");
+    // 工作线程捕获 this：移动后 jthread 仍指向旧地址，因此连移动也一并禁掉。
+    AsyncLogger(AsyncLogger&&) = delete ("工作线程捕获 this，移动会让 jthread 指向旧地址");
+    auto operator=(AsyncLogger&&)
+        -> AsyncLogger& = delete ("工作线程捕获 this，移动会让 jthread 指向旧地址");
 
     // 先请求停止，再由工作线程按 FIFO 排空队列，最后 join。
     ~AsyncLogger() { stop(); }

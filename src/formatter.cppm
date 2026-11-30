@@ -181,8 +181,9 @@ public:
           info_(info),
           fixed_size_(fixed_size) {}
 
-    scoped_padder(const scoped_padder&) = delete;
-    auto operator=(const scoped_padder&) -> scoped_padder& = delete;
+    scoped_padder(const scoped_padder&) = delete ("析构负责补齐或截断，拷贝会让缓冲被处理两次");
+    auto operator=(const scoped_padder&)
+        -> scoped_padder& = delete ("析构负责补齐或截断，拷贝会让缓冲被处理两次");
 
     ~scoped_padder() {
         if (!info_.enabled) {

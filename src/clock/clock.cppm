@@ -30,8 +30,10 @@ auto make_clock(ClockSpec spec) -> std::unique_ptr<TimestampClock> {
         case ClockSourceType::User:
             return std::make_unique<UserClock>(*spec.user());
     }
+    // fail_config 只会抛异常或终止，从不返回；这里显式声明控制流终止，
+    // 不再留一个永远不会走到的 return nullptr。
     ylog::detail::errors::fail_config<std::invalid_argument>("未知的 ClockSourceType");
-    return nullptr;  // 不可达
+    std::unreachable();
 }
 
 // 给不是 Message 的调用方（按日 sink、formatter 初始化）直接取墙钟。

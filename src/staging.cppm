@@ -70,8 +70,9 @@ inline constexpr auto min_payload_window = std::size_t{256};
 class borrowed_staging {
 public:
     borrowed_staging() : text_(payload_buffer()) {}
-    borrowed_staging(const borrowed_staging&) = delete;
-    auto operator=(const borrowed_staging&) -> borrowed_staging& = delete;
+    borrowed_staging(const borrowed_staging&) = delete ("adapter 借用线程局部缓冲，不可拷贝");
+    auto operator=(const borrowed_staging&)
+        -> borrowed_staging& = delete ("adapter 借用线程局部缓冲，不可拷贝赋值");
 
     // 窗口写入：size 常驻等于容量，只有容量增长时才零填充一次；稳态每条不填充。
     auto window() -> std::span<char> {
@@ -122,8 +123,9 @@ auto staging_message() -> OwnedMessage& {
 class owned_staging {
 public:
     owned_staging() : message_(staging_message()) {}
-    owned_staging(const owned_staging&) = delete;
-    auto operator=(const owned_staging&) -> owned_staging& = delete;
+    owned_staging(const owned_staging&) = delete ("adapter 借用线程局部缓冲，不可拷贝");
+    auto operator=(const owned_staging&)
+        -> owned_staging& = delete ("adapter 借用线程局部缓冲，不可拷贝赋值");
 
     auto window() -> std::span<char> { return message_.window(min_payload_window); }
 
@@ -161,7 +163,9 @@ auto produce(S& staging,
     auto window = staging.window();
     auto result =
         std::format_to_n(window.data(), window.size(), format, std::forward<Args>(args)...);
-    if (result.size > window.size()) {
+    // result.size 是 format_to_n 的 iter_difference_t（有符号），window.size() 是无符号；
+    // 直接比较会触发 -Wsign-compare，cmp_greater 在混合符号下给出与「>」一致的结果。
+    if (std::cmp_greater(result.size, window.size())) {
         window = staging.grow(result.size);
         result =
             std::format_to_n(window.data(), window.size(), format, std::forward<Args>(args)...);

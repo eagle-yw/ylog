@@ -136,8 +136,10 @@ public:
         }
     }
 
-    RotatingFileSink(const RotatingFileSink&) = delete;
-    auto operator=(const RotatingFileSink&) -> RotatingFileSink& = delete;
+    RotatingFileSink(const RotatingFileSink&) =
+        delete ("sink 独占输出流，策略持有自身状态地址，不可拷贝");
+    auto operator=(const RotatingFileSink&)
+        -> RotatingFileSink& = delete ("sink 独占输出流，策略持有自身状态地址，不可拷贝赋值");
 
     // 策略里保存了 state_ 的地址，移动后必须重绑。
     RotatingFileSink(RotatingFileSink&& other) noexcept

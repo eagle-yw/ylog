@@ -96,27 +96,29 @@ public:
     }
 
     // 按名称查找同步 logger，不存在或名字属于异步组件时返回空句柄。
+    // 表带透明哈希，name 直接参与查找，不为一次查表临时构造 std::string。
     auto get(std::string_view name) -> std::shared_ptr<Logger> {
         std::lock_guard lock(mutex_);
-        auto it = entries_.find(std::string(name));
+        auto it = entries_.find(name);
         return it != entries_.end() ? it->second.synchronous : nullptr;
     }
 
     // 按名称查找异步组件，不存在或名字属于同步 logger 时返回空句柄。
     auto get_async(std::string_view name) -> std::shared_ptr<AsyncLogger> {
         std::lock_guard lock(mutex_);
-        auto it = entries_.find(std::string(name));
+        auto it = entries_.find(name);
         return it != entries_.end() ? it->second.asynchronous : nullptr;
     }
 
     auto contains(std::string_view name) -> bool {
         std::lock_guard lock(mutex_);
-        return entries_.contains(std::string(name));
+        return entries_.contains(name);
     }
 
     // 摘除并销毁：同步 logger 直接释放，异步组件在最后一个句柄释放后完成排空。
     // 没有任何外部句柄时，析构（含排空）发生在 drop() 返回之前。
     // default 是常驻槽位——default_logger() 缓存了它的引用，摘除会让引用悬垂。
+    [[nodiscard("返回值表示是否真的摘除；忽略它会掩盖「名字不存在」或「名字是保留名」")]]
     auto drop(std::string_view name) -> bool {
         if (DefaultSlot::is_reserved(name)) {
             return false;
@@ -124,7 +126,7 @@ public:
         auto removed = Entry{};
         {
             std::lock_guard lock(mutex_);
-            auto it = entries_.find(std::string(name));
+            auto it = entries_.find(name);
             if (it == entries_.end()) {
                 return false;
             }
@@ -162,9 +164,10 @@ public:
 
     // 按名称设置级别，作用于同步或异步组件；名称不存在返回 false。与上一个重载一样
     // 不触发懒创建——保留名已属于同步 Logger，但条目要等 default_logger() 才存在。
+    [[nodiscard("返回值表示名称是否存在；忽略它会掩盖拼错的 logger 名")]]
     auto set_level(std::string_view name, Level level) -> bool {
         std::lock_guard lock(mutex_);
-        auto it = entries_.find(std::string(name));
+        auto it = entries_.find(name);
         if (it == entries_.end()) {
             return false;
         }
@@ -196,8 +199,9 @@ public:
         }
     }
 
-    Registry(const Registry&) = delete;
-    auto operator=(const Registry&) -> Registry& = delete;
+    Registry(const Registry&) = delete ("注册表持有全局唯一命名表，不可拷贝");
+    auto operator=(const Registry&)
+        -> Registry& = delete ("注册表持有全局唯一命名表，不可拷贝赋值");
 
 private:
     // 一个名字对应一个条目，二者恰有一个非空。句柄由表项共享持有。
@@ -216,7 +220,16 @@ private:
         }
     };
 
-    using Table = std::unordered_map<std::string, Entry>;
+    // 名字键的透明哈希：查找直接吃 string_view（异构查找），insert / try_emplace 仍用
+    // std::string——键要存进表里，本来就少不了一次构造；查找路径则不必为看一眼表分配。
+    struct name_hash {
+        using is_transparent = void;
+        auto operator()(std::string_view text) const noexcept -> std::size_t {
+            return std::hash<std::string_view>{}(text);
+        }
+    };
+
+    using Table = std::unordered_map<std::string, Entry, name_hash, std::equal_to<>>;
 
     // default 槽位的唯一策略：保留名 + 懒创建 + 常驻，三件事同源。
     // 删掉本类型会让不变量重新散落回创建（create / create_async）与摘除
@@ -230,7 +243,7 @@ private:
         // 懒创建：调用方持锁。已存在则返回既有实例；不存在则定型 sink 集合
         // 后插入，不预占空条目。
         static auto obtain(Table& entries) -> Logger& {
-            auto it = entries.find(std::string(default_logger_name));
+            auto it = entries.find(default_logger_name);
             if (it != entries.end()) {
                 // 正常路径不可达：create_async 用 is_reserved() 无条件拒绝保留名，槽位只能
                 // 由本函数以同步 Logger 填充。保留这条分支，让绕过策略的改动立刻响亮失败，

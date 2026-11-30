@@ -59,8 +59,8 @@ public:
     explicit FileSink(FileConfig config)
         : target_(detail::make_file_target_config(std::move(config)), detail::no_rotation{}) {}
 
-    FileSink(const FileSink&) = delete;
-    auto operator=(const FileSink&) -> FileSink& = delete;
+    FileSink(const FileSink&) = delete ("FileSink 独占一条输出流，不可拷贝");
+    auto operator=(const FileSink&) -> FileSink& = delete ("FileSink 独占一条输出流，不可拷贝赋值");
     FileSink(FileSink&&) noexcept = default;
     auto operator=(FileSink&&) noexcept -> FileSink& = default;
     ~FileSink() = default;
