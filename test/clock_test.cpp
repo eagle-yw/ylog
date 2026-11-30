@@ -21,12 +21,13 @@ public:
     }
 };
 
-// 用 %E（epoch 秒）观察消息时间戳：与时区无关，整数便于比较。
-auto capturing_sink(std::vector<std::string>& lines) -> std::vector<ylog::AnySink> {
+// 用指定 pattern 观察消息：%E 看时间戳，%v 看纯文本路径是否取时。
+auto capturing_sink(std::vector<std::string>& lines, std::string_view pattern = "%E")
+    -> std::vector<ylog::AnySink> {
     return ylog::make_sinks(
         ylog::AnySink{ylog::CallbackSink{ylog::CallbackConfig{
                           .fn = [&lines](std::string_view line) { lines.emplace_back(line); }}},
-                      "%E"});
+                      pattern});
 }
 
 auto epoch_seconds(std::string_view line) -> std::int64_t {
@@ -122,6 +123,53 @@ TEST(ClockTest, UserClockIsReadPerMessage) {
     EXPECT_EQ(epoch_seconds(lines[0]), 1'700'000'000);
     EXPECT_EQ(epoch_seconds(lines[1]), 1'700'000'001);
     EXPECT_EQ(epoch_seconds(lines[2]), 1'700'000'002);
+}
+
+TEST(ClockTest, SyncLoggerSkipsClockWhenPatternNeedsNoTime) {
+    // "%v" 不读时间戳：同步路径不应调用时钟源（step=1 时任何一次取时都会推进计数）。
+    auto source = test_clock_source{};
+    source.step = 1;
+    auto lines = std::vector<std::string>{};
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "clock-skip",
+        .clock = ylog::ClockSpec{ylog::ClockSourceType::User, &source},
+        .sinks = capturing_sink(lines, "%v"),
+    });
+
+    logger.info({}, "first");
+    logger.info({}, "second");
+    ASSERT_EQ(lines.size(), 2u);
+    EXPECT_EQ(source.nanoseconds, 0u);
+}
+
+TEST(ClockTest, AggregatesTimestampNeedAcrossSinks) {
+    // 聚合看「任一 sink 需要」：单个 sink 换成时间 pattern 后恢复取时，
+    // 全部换回 "%v" 后再次跳过。
+    auto source = test_clock_source{};
+    source.step = 1;
+    auto lines = std::vector<std::string>{};
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "clock-aggregate",
+        .clock = ylog::ClockSpec{ylog::ClockSourceType::User, &source},
+        .sinks = ylog::make_sinks(
+            ylog::AnySink{ylog::CallbackSink{ylog::CallbackConfig{
+                              .fn = [&lines](std::string_view line) { lines.emplace_back(line); }}},
+                          "%v"},
+            ylog::AnySink{ylog::CallbackSink{ylog::CallbackConfig{
+                              .fn = [&lines](std::string_view line) { lines.emplace_back(line); }}},
+                          "%v"}),
+    });
+
+    logger.info({}, "plain");
+    EXPECT_EQ(source.nanoseconds, 0u);
+
+    logger.set_sink_pattern(1, "%E");
+    logger.info({}, "with-time");
+    EXPECT_EQ(source.nanoseconds, 1u);
+
+    logger.set_pattern("%v");
+    logger.info({}, "plain-again");
+    EXPECT_EQ(source.nanoseconds, 1u);
 }
 
 TEST(ClockTest, UserClockRequiresSource) {

@@ -175,6 +175,12 @@ public:
     // 底层 sink 声明的颜色模式；没有声明该协议的 sink 视为永不着色。
     auto color_mode() const -> ColorMode { return model_->color_mode(); }
 
+    // 该 sink 当前 formatter 是否读取时间戳；同步路径据此跳过取时。
+    auto needs_timestamp() const -> bool {
+        std::lock_guard lock(mutex_);
+        return formatter_->needs_timestamp();
+    }
+
 private:
     struct Concept {
         virtual ~Concept() = default;
@@ -221,11 +227,18 @@ public:
     // 集合在创建期定型：构造后不再增删，只有元素可配置。
     explicit SinkSet(std::vector<AnySink> sinks)
         : sinks_(std::move(sinks)),
-          failing_(sinks_.size()) {}
+          failing_(sinks_.size()) {
+        refresh_needs_timestamp_();
+    }
 
     // 结构不可变、元素可配置。不交出可移动的 AnySink 视图：移动构造会把元素搬空，
     // 让后续写入解引用空 model_。逐 sink 的配置只经下标接口。
     auto size() const -> std::size_t { return sinks_.size(); }
+
+    // 所有 sink 都不需要时间戳时，同步路径可以跳过 TSC 捕获。
+    auto needs_timestamp() const -> bool {
+        return needs_timestamp_.load(std::memory_order_relaxed);
+    }
 
     // pattern 快照，可在任意线程查询。
     auto pattern(std::size_t index) const -> std::string { return at(index).pattern(); }
@@ -235,15 +248,18 @@ public:
         for (auto& sink : sinks_) {
             sink.set_pattern(pattern);
         }
+        refresh_needs_timestamp_();
     }
 
     // 单个 sink 的 pattern / formatter 配置。
     auto set_pattern(std::size_t index, std::string_view pattern) -> void {
         at(index).set_pattern(pattern);
+        refresh_needs_timestamp_();
     }
 
     auto set_formatter(std::size_t index, std::unique_ptr<Formatter> formatter) -> void {
         at(index).set_formatter(std::move(formatter));
+        refresh_needs_timestamp_();
     }
 
     // formatter 归属 sink：每个 sink 拿独立 clone，改一个不影响另一个。
@@ -251,6 +267,7 @@ public:
         for (auto& sink : sinks_) {
             sink.set_formatter(prototype.clone());
         }
+        refresh_needs_timestamp_();
     }
 
     // 同步路径：异常照常向外传播，行为与内联循环一致。
@@ -316,9 +333,19 @@ private:
         return sinks_[index];
     }
 
+    // 配置变更后重算：任一 sink 的 formatter 需要时间戳，同步路径就必须取时。
+    auto refresh_needs_timestamp_() -> void {
+        auto needed = false;
+        for (auto& sink : sinks_) {
+            needed = needed || sink.needs_timestamp();
+        }
+        needs_timestamp_.store(needed, std::memory_order_relaxed);
+    }
+
     std::vector<AnySink> sinks_;
     std::vector<ylog::detail::errors::failure_latch>
         failing_;  // 与 sinks_ 等长，逐 sink 的上报锁存
+    std::atomic<bool> needs_timestamp_{false};
 };
 
 }  // namespace detail

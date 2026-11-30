@@ -51,6 +51,41 @@ TEST(FormatterTest, ColorRangeComesBackFromFormatThroughTheBaseClass) {
     EXPECT_EQ(out, "Info msg\n");
 }
 
+TEST(FormatterTest, NeedsTimestampOnlyForTimeFields) {
+    auto plain = ylog::PatternFormatter{"%v"};
+    EXPECT_FALSE(plain.needs_timestamp());
+
+    // 默认 pattern 带时间前缀，必须取时。
+    EXPECT_TRUE(ylog::PatternFormatter{}.needs_timestamp());
+
+    for (auto pattern : {std::string_view{"%Y"}, std::string_view{"%e"}, std::string_view{"%E"},
+                         std::string_view{"%u"}, std::string_view{"%+"}}) {
+        EXPECT_TRUE(ylog::PatternFormatter{pattern}.needs_timestamp());
+    }
+
+    // 换 pattern 后按新编译结果回答。
+    plain.set_pattern("%H:%M:%S");
+    EXPECT_TRUE(plain.needs_timestamp());
+    plain.set_pattern("%v");
+    EXPECT_FALSE(plain.needs_timestamp());
+}
+
+TEST(FormatterTest, CustomFormatterDefaultsToNeedingTimestamp) {
+    struct PlainFormatter final : ylog::Formatter {
+        auto format(const ylog::Message&, std::string& dest) -> ylog::ColorRange override {
+            dest.append("plain\n");
+            return {};
+        }
+        auto clone() const -> std::unique_ptr<ylog::Formatter> override {
+            return std::make_unique<PlainFormatter>(*this);
+        }
+        auto pattern() const -> std::string_view override { return ""; }
+    };
+
+    // 保守默认：自定义 formatter 不覆盖 needs_timestamp 时仍会被取时。
+    EXPECT_TRUE(PlainFormatter{}.needs_timestamp());
+}
+
 TEST(FormatterTest, PlainFormatterReturnsEmptyColorRange) {
     struct PlainFormatter final : ylog::Formatter {
         auto format(const ylog::Message&, std::string& dest) -> ylog::ColorRange override {

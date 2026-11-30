@@ -43,9 +43,13 @@ public:
         // 文本写进线程局部 payload，Message 只借用它：sink 集合同步消费完才返回，
         // 视图不会活过本次调用。重入契约见 :staging。
         auto staging = detail::borrowed_staging{};
+        // 所有 sink 的 formatter 都不读时间戳时（如 pattern "%v"）跳过取时；
+        // 元信息仍带着零值 Timestamp，但没有任何字段会用到它。
+        auto needs_timestamp = sink_set().needs_timestamp();
         detail::produce(
-            staging, level, name(), location, [this] { return current_time(); }, format,
-            std::forward<Args>(args)...);
+            staging, level, name(), location,
+            [this, needs_timestamp] { return needs_timestamp ? current_time() : Timestamp{}; },
+            format, std::forward<Args>(args)...);
         sink_set().write(staging.view());
         staging.reclaim();
         // flush_on：同步路径在写出后立刻落盘；flush 失败照常向调用方抛出。
