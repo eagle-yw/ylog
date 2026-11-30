@@ -2,9 +2,9 @@
 // （folded）格式。
 //
 // 两种时钟：
-// - Cpu（默认）：ITIMER_PROF，按进程 CPU 时间计时。精度是内核 tick（1/CLK_TCK，
-//   常见 10ms），信号可能投递给任意未阻塞线程，因此阻塞帧与线程占比是近似值。
-//   回答「CPU 花在哪」。
+// - Cpu（默认）：ITIMER_PROF，按进程 CPU 时间计时。请求的周期会被内核向上取整到
+//   调度 tick（HZ=250 时实测最小 4ms），信号可能投递给任意未阻塞线程，因此阻塞帧
+//   与线程占比是近似值。回答「CPU 花在哪」。
 // - Wall：为每个线程各建一个 CLOCK_MONOTONIC 定时器（SIGEV_THREAD_ID，可到毫秒级），
 //   线程被独立采样，阻塞在 futex / cond_wait 的时间也会出现。回答「墙钟时间花在哪」。
 //   启动后新建的线程由扫描线程在约 100ms 内补建定时器（扫描线程自身不采样）；
@@ -45,8 +45,8 @@ enum class SampleClock {
     Wall,  // 每线程 CLOCK_MONOTONIC 定时器：含阻塞时间
 };
 
-// 采样参数。Cpu 模式下 interval 受内核 jiffies 限制：实际周期是 1/CLK_TCK
-// （CLK_TCK=100 时为 10ms），更小的取值会被向上取整。Wall 模式走 POSIX 定时器，
+// 采样参数。Cpu 模式下 interval 受内核调度 tick 限制：实际周期是 tick 的整数倍
+// （HZ=250 时实测最小 4ms），更小的取值会被向上取整。Wall 模式走 POSIX 定时器，
 // 可以按毫秒级工作。
 struct SamplingOptions {
     std::chrono::microseconds interval{10'000};
@@ -60,6 +60,10 @@ auto start_sampling(SamplingOptions options = {}) -> void;
 // 停止采样，返回形如 "root;child;leaf  12\n" 的折叠栈文本（按栈字典序排列）。
 // 未在采样时返回空串。
 auto stop_sampling() -> std::string;
+
+// 当前会话已请求的样本数（含超过容量被丢弃的部分）；未采样时为 0。
+// 采样进行中即可读取，供调用方判断样本量是否已经足够。
+auto sampled_count() -> std::size_t;
 
 // RAII 包装：析构时若未显式 stop() 也会停止采样，避免定时器残留。
 class SamplingSession {
@@ -441,6 +445,11 @@ auto stop_sampling() -> std::string {
                      dropped, capacity);
     }
     return text;
+}
+
+auto sampled_count() -> std::size_t {
+    auto* storage = active_storage.load(std::memory_order_acquire);
+    return storage == nullptr ? 0 : storage->count.load(std::memory_order_relaxed);
 }
 
 }  // namespace bench

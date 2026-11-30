@@ -2,16 +2,19 @@
 // flamegraph.py 渲染为 SVG。
 //
 // 用法：
-//   bench_profile [folded 输出路径] [消息条数] [--wall] [--sync] [--capacity N] [--sink PATH]
-//   bench_profile /tmp/profile.folded 20000000
-//   bench_profile /tmp/wall.folded 20000000 --wall
-//   bench_profile /tmp/sync.folded 20000000 --sync
-//   bench_profile /tmp/sync.folded 2000000 --sync --sink /tmp/profile.log
+//   bench_profile [folded 输出路径] [每轮消息数] [--wall] [--sync] [--samples N]
+//                 [--capacity N] [--sink PATH]
+//   bench_profile /tmp/profile.folded 5000000
+//   bench_profile /tmp/wall.folded 5000000 --wall
+//   bench_profile /tmp/sync.folded 5000000 --sync
+//   bench_profile /tmp/sync.folded 500000 --sync --sink /tmp/profile.log
 //
-// 默认 CPU 模式（ITIMER_PROF，精度 1/CLK_TCK，常见 10ms）：200 万条只有几百个
-// 样本，默认 2000 万条才够；看的是 CPU 花在哪。--wall 改为每线程 CLOCK_MONOTONIC
-// 定时器（1ms），阻塞在 cond_wait / futex 的时间也会出现，看的是墙钟时间花在哪。
-// 墙钟模式约 2000 样本/秒，长时间跑要相应调大 --capacity（默认 65536）。
+// 样本量由 --samples（默认 2000）决定，不由消息条数决定：同一进程里重复跑工作负载，
+// 直到样本数达标。代码优化后单条更快，只会让同样样本量跑更多条消息，图的分辨率不变。
+// CPU 模式（ITIMER_PROF）的周期被内核取整到调度 tick（HZ=250 时 4ms），2000 个样本
+// 约 8 秒 CPU 时间；--wall 改为每线程 CLOCK_MONOTONIC 定时器（1ms），阻塞在
+// cond_wait / futex 的时间也会出现，看的是墙钟时间花在哪。墙钟模式约 2000 样本/秒，
+// 长时间跑要相应调大 --capacity（默认 65536）。
 //
 // 两条工作负载：
 //   - 默认异步：AsyncLogger + FileSink(/dev/null)，一张图同时看到生产者的格式化与
@@ -64,9 +67,6 @@ enum class Workload {
     for (auto i = std::size_t{0}; i < messages; ++i) {
         logger.info({}, "Hello logger: msg number {}", i);
     }
-    // flush 屏障 + stop：让工作线程把队列排空，采样覆盖到收尾阶段。
-    logger.flush();
-    logger.stop();
 }
 
 [[gnu::noinline]] auto produce_sync(ylog::Logger& logger, std::size_t messages) -> void {
@@ -90,7 +90,8 @@ auto run(Workload workload, std::size_t messages, std::string_view sink_path) ->
 
 int main(int argc, char* argv[]) {
     auto folded_path = std::string{"flamegraph.folded"};
-    auto messages = std::size_t{20'000'000};
+    auto messages = std::size_t{5'000'000};  // 每轮条数：样本够了就停，不按总条数走
+    auto target_samples = std::size_t{2000};
     auto wall = false;
     auto capacity = std::size_t{0};
     auto workload = profile_workload::Workload::async;
@@ -106,6 +107,8 @@ int main(int argc, char* argv[]) {
                 workload = profile_workload::Workload::sync;
             } else if (argument == "--capacity" && index + 1 < argc) {
                 capacity = static_cast<std::size_t>(std::stoul(argv[++index]));
+            } else if (argument == "--samples" && index + 1 < argc) {
+                target_samples = static_cast<std::size_t>(std::stoul(argv[++index]));
             } else if (argument == "--sink" && index + 1 < argc) {
                 sink_path = argv[++index];
             } else {
@@ -121,6 +124,9 @@ int main(int argc, char* argv[]) {
         if (messages == 0) {
             throw std::runtime_error{"消息条数必须大于 0"};
         }
+        if (target_samples == 0) {
+            throw std::runtime_error{"目标样本数必须大于 0"};
+        }
 
         auto directory = std::filesystem::path{folded_path}.parent_path();
         if (!directory.empty()) {
@@ -128,36 +134,61 @@ int main(int argc, char* argv[]) {
         }
 
         auto sampling = bench::SamplingOptions{};
+        // 1ms 是能提的最小值：内核会把它取整到调度 tick（HZ=250 → 4ms）。
+        sampling.interval = std::chrono::milliseconds{1};
         if (wall) {
             sampling.clock = bench::SampleClock::Wall;
-            sampling.interval = std::chrono::milliseconds{1};
         }
         if (capacity != 0) {
             sampling.capacity = capacity;
         }
         auto sync = workload == profile_workload::Workload::sync;
-        std::println("采样模式：{}；工作负载：{}；输出：{}",
+        std::println("采样模式：{}；工作负载：{}；目标 {} 个样本；输出：{}",
                      wall ? "墙钟（每线程 1ms）" : "CPU（ITIMER_PROF）",
-                     sync ? "同步 Logger" : "异步 AsyncLogger", sink_path);
+                     sync ? "同步 Logger" : "异步 AsyncLogger", target_samples, sink_path);
 
         // 预热：先跑一小段，让分配器、页表与缓存的延迟初始化发生在采样之外。
         profile_workload::run(workload, messages / 20 + 1, sink_path);
 
         // 先建好组件，再开始采样：异步工作线程随构造启动，墙钟模式才采得到它。
+        // 采样期间重复跑每轮 messages 条，直到样本数达标；收尾动作（异步排空与 join）
+        // 也留在采样会话里，与原口径一致。
         auto folded = std::string{};
+        auto collect = [&](auto&& make_component, auto&& produce, auto&& finish) {
+            auto component = make_component(sink_path);
+            auto session = bench::SamplingSession{sampling};
+            auto rounds = std::size_t{0};
+            auto previous = bench::sampled_count();
+            while (bench::sampled_count() < target_samples) {
+                produce(*component, messages);
+                ++rounds;
+                auto current = bench::sampled_count();
+                if (current == previous) {
+                    // 信号被屏蔽或处理器没装上：再跑也是空转，带着已有样本退出。
+                    std::println(std::cerr, "警告：第 {} 轮没有新增样本，提前结束", rounds);
+                    break;
+                }
+                previous = current;
+            }
+            auto collected = bench::sampled_count();
+            finish(*component);
+            auto text = session.stop();
+            std::println("样本 {} 个（目标 {}），共 {} 轮 × {} 条", collected, target_samples,
+                         rounds, messages);
+            return text;
+        };
         if (sync) {
-            auto logger = profile_workload::make_sync_logger(sink_path);
-            auto session = bench::SamplingSession{sampling};
-            profile_workload::produce_sync(*logger, messages);
-            folded = session.stop();
+            folded = collect(profile_workload::make_sync_logger, profile_workload::produce_sync,
+                             [](auto&) {});
         } else {
-            auto logger = profile_workload::make_async_logger(sink_path);
-            auto session = bench::SamplingSession{sampling};
-            profile_workload::produce_async(*logger, messages);
-            folded = session.stop();
+            folded = collect(profile_workload::make_async_logger, profile_workload::produce_async,
+                             [](auto& logger) {
+                                 logger.flush();
+                                 logger.stop();
+                             });
         }
         if (folded.empty()) {
-            throw std::runtime_error{"未采集到样本：负载可能在第一个采样周期内就跑完了"};
+            throw std::runtime_error{"未采集到样本：采样器没有记录任何栈"};
         }
 
         auto stream = std::ofstream{folded_path};
