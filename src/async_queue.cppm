@@ -68,6 +68,9 @@ public:
           capacity_(capacity),
           policy_(policy) {
         assert(capacity_ > 0);
+        // 容量是 2 的幂时用掩码算下标，否则回退到取模。
+        capacity_is_pow2_ = (capacity_ & (capacity_ - 1)) == 0;
+        capacity_mask_ = capacity_is_pow2_ ? capacity_ - 1 : 0;
         // 无锁环要求槽位一次成型：每个槽位在自己位置上是「可写」的。
         for (auto index = std::size_t{0}; index < capacity_; ++index) {
             cells_[index].sequence.store(writable_stamp(index), std::memory_order_relaxed);
@@ -253,8 +256,11 @@ private:
         return position * 2 + 1;
     }
 
-    // 无锁环的下标运算。capacity 是任意正整数，不做 2 的幂假设。
-    auto index_of(std::size_t position) const -> std::size_t { return position % capacity_; }
+    // 无锁环的下标运算。capacity 是任意正整数，不做 2 的幂假设；命中 2 的幂时走
+    // 掩码（默认 8192），否则退化为取模——64 位除法在热路径上约 20 周期。
+    auto index_of(std::size_t position) const -> std::size_t {
+        return capacity_is_pow2_ ? (position & capacity_mask_) : (position % capacity_);
+    }
 
     // 尝试入队；成功时返回位置，并与 message 互换缓冲。失败（环满）不动 message。
     auto try_push(OwnedMessage& message) -> std::optional<std::size_t>;
@@ -334,7 +340,11 @@ private:
     std::unique_ptr<Cell[]> cells_;
     alignas(64) std::atomic<std::size_t> enqueue_pos_{0};
     alignas(64) std::atomic<std::size_t> dequeue_pos_{0};
-    std::size_t capacity_;
+    // 只读常量单独占一条缓存行：capacity_ 原先与 dequeue_pos_ 同行，worker 每次
+    // 出队写 dequeue_pos_ 都会把生产者每条都要读的 capacity_ 一起失效。
+    alignas(64) std::size_t capacity_;
+    std::size_t capacity_mask_{0};        // 2 的幂时相当于 capacity_ - 1
+    bool capacity_is_pow2_{false};        // 默认 8192 命中，省掉每条一次 64 位取模
     std::size_t producer_wake_below_{0};  // 积压严格低于该值才唤醒等容量的生产者
     // 正在 cv_space_ 上等待的生产者数量。只在 mutex_ 下读写；释放方据此决定是否
     // 真的发通知，避免无等待者时的空唤醒。
