@@ -70,7 +70,8 @@ TEST(ClockTest, DefaultClockMatchesSystemTime) {
 
     logger.info({}, "hello");
     ASSERT_EQ(lines.size(), 1u);
-    EXPECT_NEAR(epoch_seconds(lines.front()), system_epoch_seconds(), 2);
+    EXPECT_NEAR(static_cast<double>(epoch_seconds(lines.front())),
+                static_cast<double>(system_epoch_seconds()), 2);
 }
 
 TEST(ClockTest, SystemClockMatchesSystemTime) {
@@ -83,7 +84,8 @@ TEST(ClockTest, SystemClockMatchesSystemTime) {
 
     logger.info({}, "hello");
     ASSERT_EQ(lines.size(), 1u);
-    EXPECT_NEAR(epoch_seconds(lines.front()), system_epoch_seconds(), 2);
+    EXPECT_NEAR(static_cast<double>(epoch_seconds(lines.front())),
+                static_cast<double>(system_epoch_seconds()), 2);
 }
 
 TEST(ClockTest, UserClockUsesProvidedNanoseconds) {

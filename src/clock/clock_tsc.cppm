@@ -23,6 +23,9 @@ namespace ylog::detail {
 
 #if defined(YLOG_TSC_CLOCK)
 
+// __int128 是 GCC/Clang 扩展，-pedantic 下直接用会报错；__extension__ 只关闭这一处诊断。
+__extension__ using wide_int = __int128;
+
 inline constexpr auto calibration_window = std::chrono::milliseconds{2};
 inline constexpr auto resync_interval = std::chrono::milliseconds{500};
 inline constexpr auto fractional_bits = 32u;
@@ -171,7 +174,7 @@ inline auto convert(std::uint64_t tsc) -> std::int64_t {
         auto delta = static_cast<std::int64_t>(tsc - base_tsc);
         // 128 位中间量：空闲很久的线程也不会溢出。
         auto offset =
-            static_cast<std::int64_t>((static_cast<__int128>(delta) * ratio) >> fractional_bits);
+            static_cast<std::int64_t>((static_cast<wide_int>(delta) * ratio) >> fractional_bits);
         return base_ns + offset;
     }
 }
