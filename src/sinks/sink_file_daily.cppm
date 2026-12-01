@@ -94,7 +94,9 @@ struct daily_strategy {
     daily_options options;
     std::chrono::system_clock::time_point next_rotation{};
     // 本进程创建的文件（保留记账）。启动前就存在的文件不属于本次进程，不计入。
-    std::vector<std::filesystem::path> created_files;
+    // 带默认成员初始化器（与 next_rotation 同一口径）：聚合初始化只点 options 时，
+    // 这里才不会触发 -Wmissing-field-initializers（CI 以 -Werror 构建）。
+    std::vector<std::filesystem::path> created_files{};
 
     auto initial_plan() -> rotation_plan {
         auto now = options.clock();
