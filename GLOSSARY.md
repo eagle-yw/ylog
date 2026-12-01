@@ -10,8 +10,14 @@ _Avoid_: 严重度、日志等级
 **Message**：一次日志记录的内容与其来源位置的结合体，是格式化与输出之间的传递单位。内容与 logger 名都是借用视图，只在同步投递期间有效；异步投递由内部拥有型消息保证文本存活，文本缓冲在 staging / 槽位 / 批次条目之间互换。取时是惰性的：同步路径只在 `timestamp()` 第一次被读取时才向 logger 的时钟要一份 `Timestamp`，换算结果同时缓存；异步路径在生产者线程取一次。
 _Avoid_: 日志条目、LogEntry、record
 
-**MessageFields**：一条记录的元信息聚合（`Level`、logger 名、`SourceLocation`、`Timestamp`、线程 id），公开只读构造与访问。`Message` 与拥有型消息用它交换元信息，不参与文本所有权。
+**MessageFields**：一条记录的元信息聚合（`Level`、logger 名、`SourceLocation`、`Timestamp`、线程 id、MDC 快照），公开只读构造与访问。`Message` 与拥有型消息用它交换元信息，不参与文本所有权。
 _Avoid_: 消息头、header、metadata
+
+**MDC**：线程局部的映射诊断上下文。`ylog::mdc::put` / `get` / `get_context` / `clear` 维护当前线程的 `key:value` 集合，按 key 升序渲染为 `k1:v1 k2:v2`（与 spdlog 的 `std::map` 同序）；空上下文不分配、不引用计数、不做原子操作。`%&` 输出它，且每条 `key:value` 各自参与 padding；`%+` 在上下文非空时插入 `[k1:v1 k2:v2] ` 段。`clear()` 只清空当前线程，不影响已入队的消息。
+_Avoid_: 诊断上下文、context map、MDC 容器
+
+**MDC 快照**：一条 `Message` 在构造点捕获的 MDC 视图（`MdcSnapshot`）。同步路径借用线程局部上下文，异步路径由拥有型消息复制副本，因此 worker 线程输出的是生产者上下文而不是自己的线程局部状态。
+_Avoid_: 上下文副本、context 快照
 
 **SourceLocation**：一条日志产生处的源文件、行号与函数信息。生命周期由两种构造形态表达：`stable()`（`std::source_location` 的静态存储，或拥有型消息里的副本）与 `borrowed()`（只活到 `log()` 返回，异步路径据此复制）；改来源的 setter 会把形态变为借用。
 _Avoid_: 调用点、调用位置

@@ -43,6 +43,24 @@ auto read_all(const std::filesystem::path& path) -> std::string {
     return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
 }
 
+// MDC 在无异常构建下同样可用：线程局部上下文、构造点快照与 %& 渲染都不依赖异常。
+auto mdc_behaves() -> void {
+    auto out = std::string{};
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "noexc-mdc",
+        .sinks = ylog::make_sinks(ylog::AnySink{Capture{&out}, "[%&] %v"}),
+    });
+
+    ylog::mdc::put("k", "v");
+    logger.info({}, "hello");
+    check(out == "[k:v] hello\n", "MDC reaches the pattern under no exceptions");
+
+    ylog::mdc::clear();
+    out.clear();
+    logger.info({}, "hello");
+    check(out == "[] hello\n", "empty MDC renders as nothing");
+}
+
 // 热路径失败必须走 err_handler，而不是 throw / terminate。
 auto reports_hot_path_failure() -> void {
     if (!std::filesystem::exists("/dev/full")) {
@@ -475,6 +493,7 @@ auto main() -> int {
     async_survives_sink_write_failure();
 
     reports_hot_path_failure();
+    mdc_behaves();
     universal_sinks_behave();
     logger_public_surface_behaves();
     generic_sinks_behave();

@@ -695,14 +695,38 @@ private:
     mutable std::chrono::system_clock::time_point last_message_time_;
 };
 
-// `%&`：MDC。Ylog 尚无 MDC 容器，识别该 flag 但输出为空，
-// 与 spdlog 在 MDC 为空时的行为一致。
+// `%&`：MDC。内容取自 Message 在构造点捕获的快照，因此异步投递打印的是生产者
+// 上下文。padding 与 spdlog 一致：逐条 `key:value`（非末条带分隔空格）参与宽度
+// 计算，空上下文按长度 0 参与——`%5&` 在空 MDC 下输出 5 个空格。
 class mdc_formatter final : public flag_formatter {
 public:
-    using flag_formatter::flag_formatter;
+    // 基类那层 padding 会跨整段内容，而这里要逐条应用，因此交给基类一个禁用形态，
+    // 原始参数留给自己。
+    explicit mdc_formatter(padding_info info) : flag_formatter(padding_info{}), info_(info) {}
 
 private:
-    auto format_value(const Message&, render_context&, std::string&) const -> void override {}
+    auto format_value(const Message& msg, render_context&, std::string& dest) const
+        -> void override {
+        auto fields = msg.mdc_context().fields();
+        if (fields.empty()) {
+            scoped_padder pad(dest, info_, 0);
+            return;
+        }
+        for (auto index = std::size_t{0}; index < fields.size(); ++index) {
+            auto last = index + 1 == fields.size();
+            // 内容长度 = key + ':' + value，非末条再加一个分隔空格。
+            auto content =
+                fields[index].key.size() + fields[index].value.size() + 1 + (last ? 0 : 1);
+            scoped_padder pad(dest, info_, content);
+            dest.append(fields[index].key);
+            dest.push_back(':');
+            dest.append(fields[index].value);
+            if (!last) {
+                dest.push_back(' ');
+            }
+        }
+    }
+    padding_info info_;
 };
 
 // 连续「秒内稳定」段的合并缓存：把若干个只依赖 std::tm 的字段（及其间字面量）
@@ -775,6 +799,20 @@ private:
             dest.append(basename(msg.location().file()));
             dest.push_back(':');
             append_int(dest, msg.location().line());
+            dest.append("] ");
+        }
+
+        // 与 spdlog 一致：MDC 非空时插入 `[k1:v1 k2:v2] `，且不受 padding 影响。
+        if (auto fields = msg.mdc_context().fields(); !fields.empty()) {
+            dest.push_back('[');
+            for (auto index = std::size_t{0}; index < fields.size(); ++index) {
+                if (index != 0) {
+                    dest.push_back(' ');
+                }
+                dest.append(fields[index].key);
+                dest.push_back(':');
+                dest.append(fields[index].value);
+            }
             dest.append("] ");
         }
         dest.append(msg.formatted());
@@ -986,7 +1024,7 @@ private:
 
 // 该内置 flag 的输出是否只由 std::tm 决定（同一秒内不变）。
 // 只列会置位 need_localtime 的 tm 字段；%E 虽然也按秒取值，但它不触发
-// need_localtime，合并后拿不到 ctx.second，故排除；%& 输出为空，同样排除。
+// need_localtime，合并后拿不到 ctx.second，故排除；%& 的内容逐条消息不同，同样排除。
 inline auto is_second_stable_flag(char flag) -> bool {
     switch (flag) {
         case 'a':

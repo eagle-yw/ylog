@@ -18,6 +18,7 @@ Mermaid，GitHub 可直接渲染。
 | sink 集合创建期定型 | 构造后不可增删，只能逐 sink 改 pattern / formatter；空集合合法，语义是丢弃 | [registry.cppm](../../src/registry.cppm) |
 | `Message` 是非拥有视图 | 同步路径借用 thread_local payload；异步路径由队列中的 `OwnedMessage` 拥有文本；元信息以公开聚合 `MessageFields` 交换 | [message.cppm](../../src/message.cppm) |
 | 窗口化文本只有一个拥有者 | `detail::owned_text` 同时持有缓冲与「本次已提交长度」，两条路径共用；`SourceLocation` 用 `stable()` / `borrowed()` 两种构造形态表达生命周期 | [message.cppm](../../src/message.cppm) |
+| MDC 快照在构造点捕获 | `MessageFields::mdc` 是视图：同步路径借用线程局部上下文，异步路径由 `detail::owned_mdc` 复制副本；空上下文不分配、不引用计数，`%&` 因此打印生产者上下文 | [mdc.cppm](../../src/mdc.cppm) |
 | 异步是独立组件 | `AsyncLogger` 不实现 `Sink`，每个实例独占一个工作线程与有界队列 | [async.cppm](../../src/async.cppm) |
 | Registry 持有共享句柄 | `create`/`get` 交出 `shared_ptr`；`drop` 只摘除表项，最后一个句柄释放时才析构（异步组件此时排空） | [registry.cppm](../../src/registry.cppm) |
 | 默认 logger 是 Registry 槽位 | `default` 保留、懒创建、常驻；初始集合恰好一个 `StdoutSink` | [registry.cppm](../../src/registry.cppm) |
@@ -146,6 +147,7 @@ flowchart BT
     LEVEL["ylog:level"]
     CLOCKTYPES["ylog:clock.types"]
     CLOCK["ylog:clock"]
+    MDC["ylog:mdc"]
     STAGING["ylog:staging"]
     MESSAGE["ylog:message"]
     FORMATTER["ylog:formatter"]
@@ -171,6 +173,7 @@ flowchart BT
 
     MESSAGE --> LEVEL
     MESSAGE --> CLOCKTYPES
+    MESSAGE --> MDC
     STAGING --> MESSAGE
     STAGING --> LEVEL
     CLOCK --> CLOCKTYPES
@@ -249,6 +252,7 @@ flowchart BT
 | `Level` | [level.cppm](../../src/level.cppm) | 严重性枚举、名称表与字符串解析 | 过滤决策 |
 | `SourceLocation` | [message.cppm](../../src/message.cppm) | 在调用点捕获文件/行号/函数 | 持有字符串 |
 | `Message` | [message.cppm](../../src/message.cppm) | 元信息 + 已格式化文本的只读视图 | 文本生命周期 |
+| `MdcSnapshot` / `ylog::mdc` | [mdc.cppm](../../src/mdc.cppm) | 线程局部上下文与构造点快照视图（空态不分配） | 输出格式与 padding |
 | `TimestampClock` / `Timestamp` | [clock_types.cppm](../../src/clock/clock_types.cppm) | 时钟源接口与时间戳捕获类型 | 具体取时方式 |
 | `TscClock` / `SystemClock` / `UserClock` | [clock/](../../src/clock) | 三种内置时钟的实现 | 时钟选择 |
 | `PatternFormatter` | [formatter.cppm](../../src/formatter.cppm) | pattern 编译、时间缓存、颜色区间 | 写输出设备 |

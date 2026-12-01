@@ -5,6 +5,7 @@
 
 #include <spdlog/details/log_msg.h>
 #include <spdlog/details/os.h>
+#include <spdlog/mdc.h>
 #include <spdlog/pattern_formatter.h>
 
 import std;
@@ -256,11 +257,55 @@ TEST(PatternOracleTest, FullFlag) {
     EXPECT_EQ(oracle_output("%10+", fixed_time(), true), oracle_output("%+", fixed_time(), true));
 }
 
-// 事实 21：%& 输出 MDC；ylog 暂无 MDC 容器，与 spdlog 空 MDC 一致输出为空。
+// 事实 21：%& 输出 MDC；空上下文时两个实现都输出空串（宽度仍参与 padding）。
 TEST(PatternOracleTest, MdcFlagIsEmpty) {
+    ylog::mdc::clear();
+    spdlog::mdc::clear();
+
     expect_same("%&");
     expect_same("[%&] %v");
     EXPECT_EQ(ylog_output("[%&] %v", fixed_time(), true), "[] payload\n");
+
+    // 空内容按长度 0 参与 padding：宽度补齐照常发生，补的是空格。
+    expect_same("%5&|");
+    expect_same("%-5&|");
+}
+
+TEST(PatternOracleTest, MdcFlagMatchesSpdlog) {
+    ylog::mdc::clear();
+    spdlog::mdc::clear();
+
+    // 两条：padding 逐条应用，而不是套在整段外面。插入顺序故意与字典序相反，
+    // 两个实现都按 key 升序输出。
+    ylog::mdc::put("b", "2");
+    ylog::mdc::put("a", "1");
+    spdlog::mdc::put("b", "2");
+    spdlog::mdc::put("a", "1");
+
+    expect_same("%&");
+    expect_same("[%&] %v");
+    expect_same("%12&|");
+    expect_same("%-12&|");
+    expect_same("%=12&|");
+
+    // %+ 在 MDC 非空时插入 `[k1:v1 k2:v2] `，且不受 padding 影响。level 名的大小写
+    // 是与 spdlog 的有意偏差（事实 2），所以这里按 ylog 口径断言整串。
+    auto date = oracle_output("[%Y-%m-%d %H:%M:%S.%e]", fixed_time(), true);
+    date.pop_back();  // 去掉 eol
+    auto expected =
+        std::format("{} [{}] [{}] [unit_oracle.cpp:{}] [a:1 b:2] {}\n", date, logger_name,
+                    ylog::level_name(ylog::Level::Info), source_line, payload);
+    EXPECT_EQ(ylog_output("%+", fixed_time(), true), expected);
+    // 显式宽度不改变 %+ 的 MDC 段落。
+    EXPECT_EQ(ylog_output("%10+", fixed_time(), true), expected);
+
+    // 截断：每条各自截到宽度。
+    ylog::mdc::put("a", "12345");
+    spdlog::mdc::put("a", "12345");
+    expect_same("%4!&|");
+
+    ylog::mdc::clear();
+    spdlog::mdc::clear();
 }
 
 // 事实全集组合：常用 pattern 与 spdlog 完全一致（%l 名称大小写除外）。

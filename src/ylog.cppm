@@ -2,6 +2,7 @@ export module ylog;
 
 export import :level;
 export import :clock.types;
+export import :mdc;
 export import :message;
 export import :formatter;
 export import :sink;

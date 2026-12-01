@@ -9,6 +9,8 @@ import std;
 import :level;
 import :clock.types;
 import :detail.platform;
+// MessageFields 携带 MDC 快照，导入方因此同时看到 mdc::put / get / get_context / clear。
+export import :mdc;
 
 namespace ylog {
 
@@ -168,6 +170,10 @@ export struct MessageFields {
     // Message::timestamp()，此时这里可能是零值——读时间请走 timestamp()。
     Timestamp timestamp{};
     std::size_t thread_id{0};
+    // 构造点的 MDC 快照。字段带默认值，旧的聚合构造点因此不必改动即可编译；
+    // 空态不分配。同步路径借用线程局部上下文，异步路径由 detail::owned_mdc
+    // 复制，视图与副本同生共死。
+    MdcSnapshot mdc;
 };
 
 // 日志消息：一次记录的元信息与已格式化文本的结合体，是格式化与输出之间的传递单位。
@@ -180,7 +186,8 @@ export struct MessageFields {
 // 元信息以 MessageFields 公开：拥有型消息与测试可以构造完整记录，但文本与来源
 // 仍是借用视图，只在本次投递期间有效。
 //
-// thread_id 在构造点捕获：异步投递报告的是生产者线程。
+// thread_id 与 MDC 快照都在构造点捕获：异步投递报告的是生产者线程与其上下文，
+// 而不是 worker 线程投递时的线程局部状态。
 // timestamp 的取时点由投递路径决定：异步路径在构造点取一次（消息可能晚于生产者
 // 很久才投递）；同步路径只带时钟，第一次读 timestamp() 时才取，纯文本 pattern
 // 因此一次都不读。两种形态的换算时机相同——读取时才把 TSC 变成墙钟并缓存。
@@ -204,7 +211,8 @@ public:
                                 .logger_name = logger_name,
                                 .location = location,
                                 .timestamp = timestamp,
-                                .thread_id = ylog::detail::platform::thread_id()},
+                                .thread_id = ylog::detail::platform::thread_id(),
+                                .mdc = ylog::mdc::snapshot()},
                   formatted,
                   lazy_clock) {}
 
@@ -236,6 +244,8 @@ public:
         return *resolved_timestamp_;
     }
     auto thread_id() const -> std::size_t { return fields_.thread_id; }
+    // 构造点的 MDC 快照；空上下文返回默认构造。按值返回，理由同 location()。
+    auto mdc_context() const -> MdcSnapshot { return fields_.mdc; }
 
 private:
     Message(MessageFields fields, std::string_view formatted, TimestampClock* lazy_clock)
@@ -330,6 +340,57 @@ private:
     std::size_t committed_{0};  // 有效长度；buffer_ 的 size 是常驻写入窗口
 };
 
+// 拥有型 MDC 快照：字段副本与指向副本的视图成对保存。
+// 视图在副本全部就位之后一次性重建（复制会让指向旧缓冲的视图悬垂），swap 时
+// 副本与视图一起交换，因此视图始终指向本对象持有的那份副本。
+// 空上下文只把 optional 复位，不持有任何容量之外的资源。
+class owned_mdc {
+public:
+    owned_mdc() = default;
+    owned_mdc(const owned_mdc&) = delete ("MDC 快照独占副本，不可拷贝");
+    auto operator=(const owned_mdc&) -> owned_mdc& = delete ("MDC 快照独占副本，不可拷贝赋值");
+    owned_mdc(owned_mdc&&) noexcept = default;
+    auto operator=(owned_mdc&&) noexcept -> owned_mdc& = default;
+    ~owned_mdc() = default;
+
+    // 生产者构造点调用：空快照只复位，不分配。
+    auto assign(const MdcSnapshot& snapshot) -> void {
+        if (snapshot.empty()) {
+            reset();
+            return;
+        }
+        if (!fields_) {
+            fields_.emplace();
+        }
+        fields_->clear();
+        for (const auto& field : snapshot.fields()) {
+            fields_->emplace_back(std::string{field.key}, std::string{field.value});
+        }
+        // 副本已稳定，这里重建的视图在本对象存活期间不再失效。
+        views_.clear();
+        views_.reserve(fields_->size());
+        for (const auto& [key, value] : *fields_) {
+            views_.push_back(MdcField{key, value});
+        }
+    }
+
+    auto view() const -> MdcSnapshot { return {views_.data(), views_.size()}; }
+
+    auto swap(owned_mdc& other) noexcept -> void {
+        fields_.swap(other.fields_);
+        views_.swap(other.views_);
+    }
+
+    auto reset() -> void {
+        fields_.reset();
+        views_.clear();
+    }
+
+private:
+    std::optional<std::vector<std::pair<std::string, std::string>>> fields_;
+    std::vector<MdcField> views_;
+};
+
 // 队列里的消息：Message 只是视图，而文本必须活到工作线程投递，
 // 因此队列持有 OwnedMessage——fields 保存元信息，owned_text 是唯一需要拥有的部分。
 // fields 里的 logger 名视图指向 logger 的常驻名字；组件在排空完成后才析构，
@@ -345,19 +406,22 @@ class OwnedMessage {
 public:
     OwnedMessage() = default;
 
-    // 生产者：文本已经写进 text_，这里接上元信息并复制借用来源。
+    // 生产者：文本已经写进 text_，这里接上元信息并复制借用来源与 MDC 快照。
     // 直接就地构造 fields，省掉「先构造 Message 再整体拷一次」的中间副本。
     // 时间戳在生产者线程取一次：异步消息可能晚于生产者很久才投递，取时点必须在
     // 入队之前，这条理由也正是同步路径可以惰性取时的原因。
+    // MDC 同理：worker 线程的线程局部上下文与生产者无关，必须在这里复制。
     auto attach(Level level,
                 std::string_view logger_name,
                 const SourceLocation& location,
                 TimestampClock& clock) -> void {
+        mdc_.assign(ylog::mdc::snapshot());
         fields_.emplace(MessageFields{.level = level,
                                       .logger_name = logger_name,
                                       .location = location,
                                       .timestamp = clock.now(),
-                                      .thread_id = ylog::detail::platform::thread_id()});
+                                      .thread_id = ylog::detail::platform::thread_id(),
+                                      .mdc = mdc_.view()});
         if (location.is_borrowed()) {
             if (!file_) {
                 file_.emplace();
@@ -380,12 +444,13 @@ public:
     auto swap(OwnedMessage& other) noexcept -> void {
         fields_.swap(other.fields_);
         text_.swap(other.text_);
+        mdc_.swap(other.mdc_);
         file_.swap(other.file_);
         function_.swap(other.function_);
     }
 
-    // 投递时的视图：文本指向 text_ 的有效长度，来源指向本对象的副本（如有），其余
-    // 元信息（含生产者线程 id）原样带回。无借用来源时直接借 fields_ 构造，只拷贝一次。
+    // 投递时的视图：文本指向 text_ 的有效长度，来源与 MDC 指向本对象的副本（如有），
+    // 其余元信息（含生产者线程 id）原样带回。无借用来源时直接借 fields_ 构造，只拷贝一次。
     auto view() const -> Message {
         assert(fields_);
         if (!file_ || !function_) {
@@ -402,6 +467,7 @@ public:
     // 丢弃/覆盖上报用。
     auto take_text() -> std::string {
         fields_.reset();
+        mdc_.reset();
         file_.reset();
         function_.reset();
         return text_.take();
@@ -412,6 +478,8 @@ public:
     auto shrink_if_large() -> void { text_.shrink_if_large(); }
 
 private:
+    // MDC 副本先于 fields_ 声明：fields_ 里的快照视图指向它的 views_。
+    owned_mdc mdc_;
     std::optional<MessageFields> fields_;
     owned_text text_;
     // 仅当来源借用调用方存储时非空；为空时 view() 直接用 fields 里的稳定来源。

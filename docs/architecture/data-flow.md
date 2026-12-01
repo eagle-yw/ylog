@@ -28,7 +28,7 @@ sequenceDiagram
     else 需要记录
         L->>P: window() + format_to_n<br/>复用常驻容量
         P-->>L: 文本视图
-        L->>L: Message(level, name(), loc, payload, current_time())<br/>捕获 timestamp 与 thread_id
+        L->>L: Message(level, name(), loc, payload, current_time())<br/>捕获 timestamp、thread_id 与 MDC 快照
         L->>S: write(message)
         loop 每个 AnySink，按创建顺序
             S->>A: write(message)
@@ -66,6 +66,8 @@ formatter——这条「短消息一次、超长消息首次两次」的契约�
 - 时间戳由 logger 创建期选定的时钟给出（默认 TSC）；`Message` 只存 `Timestamp`，
   `timestamp()` 首次读取时才换算并缓存。异步路径因此把 TSC 换算留给
   工作线程，System / User 时钟则已经是墙钟。
+- MDC 在 `attach` 时按生产者线程的上下文复制进 `OwnedMessage`：worker 的线程局部
+  上下文与生产者无关，格式期读它只会得到 worker 自己的（通常为空的）上下文。
 
 ```mermaid
 sequenceDiagram
@@ -82,7 +84,7 @@ sequenceDiagram
         A-->>C: 直接返回
     else 需要记录
         A->>A: std::format_to_n(staging.window())（容量跨次复用）
-        A->>A: staging.attach(MessageFields)<br/>生产者线程取一次 timestamp，并捕获 thread_id
+        A->>A: staging.attach(MessageFields)<br/>生产者线程取一次 timestamp，捕获 thread_id 并复制 MDC 快照
         A->>A: reached_flush = level >= flush_level()
         A->>Q: admit(staging, FlushRequest)
         Q->>Q: inflight_++（seq_cst）
@@ -473,4 +475,5 @@ stateDiagram-v2
 | `logger_name` | `BasicLogger::name_`（常驻） | 同一份常驻名字 |
 | `timestamp` | 惰性：`Message::timestamp()` 第一次被读时向时钟要一份 | 生产者构造 `MessageFields` 时 |
 | `thread_id` | `Message` 构造点 | 生产者构造 `MessageFields` 时（`OwnedMessage::view()` 不重新捕获） |
+| `mdc` | `Message` 构造点，借用线程局部上下文 | 生产者构造 `MessageFields` 时复制（`detail::owned_mdc`），视图指向副本 |
 | `location` | 调用点 `SourceLocation` | 同左 |

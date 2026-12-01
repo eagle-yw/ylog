@@ -149,10 +149,10 @@ export struct AsyncLoggerConfig {
     std::string name{};  // Registry 创建时按名覆盖
     Level level = Level::Info;
     // 队列容量。既是严格上界，也是**预留内存**：无锁环的槽位一次成型，
-    // 槽位本身 264 字节（`sizeof(detail::Cell)`，内部含一份 OwnedMessage）；文本缓冲
-    // 另有上限 512 B，合计约
+    // 槽位本身 312 字节（`sizeof(detail::Cell)`，内部含一份 OwnedMessage，其中 MDC
+    // 副本占 48 字节）；文本缓冲另有上限 512 B，合计约
     // queue_capacity × (sizeof(Cell) + 保留容量 + 2 × SSO) + max_batch 份批次缓冲，
-    // 默认 8192 约 6.5 MB（改 Message / OwnedMessage 的字段后这个数字要同步复核）。
+    // 默认 8192 约 7 MB（改 Message / OwnedMessage 的字段后这个数字要同步复核）。
     std::size_t queue_capacity = 8192;
     OverflowPolicy overflow_policy = OverflowPolicy::Block;
     ErrorHandler err_handler = default_error_handler();

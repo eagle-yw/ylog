@@ -31,6 +31,7 @@ FetchContent_MakeAvailable(googletest)
 add_executable(unit_test
     logger_test.cpp
     formatter_test.cpp
+    mdc_test.cpp
     clock_test.cpp
     async_logger_test.cpp
     registry_test.cpp
