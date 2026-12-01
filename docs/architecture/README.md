@@ -22,6 +22,7 @@ Mermaid，GitHub 可直接渲染。
 | 异步是独立组件 | `AsyncLogger` 不实现 `Sink`，每个实例独占一个工作线程与有界队列 | [async.cppm](../../src/async.cppm) |
 | Registry 持有共享句柄 | `create`/`get` 交出 `shared_ptr`，`adopt` 接管调用方已构造的同步 `Logger`；`drop` 只摘除表项，最后一个句柄释放时才析构（异步组件此时排空） | [registry.cppm](../../src/registry.cppm) |
 | 默认 logger 是 Registry 槽位 | `default` 保留、懒创建、常驻；初始集合恰好一个 `StdoutSink` | [registry.cppm](../../src/registry.cppm) |
+| 环境变量级别是显式入口 | `load_env_levels()` 只在调用时读一次 `name=level` 列表；不自动读取，非法项与未知名字跳过并限频上报，不终止进程 | [config.cppm](../../src/config.cppm) |
 
 ## 2. 分层架构
 
@@ -33,6 +34,7 @@ flowchart TB
 
     subgraph Public["公开面"]
         LOGGING["ylog:logging<br/>自由函数 info / debug / ..."]
+        CFG["ylog:config<br/>load_env_levels"]
         REG["Registry"]
         LOGGER["Logger"]
         ASYNC["AsyncLogger"]
@@ -70,12 +72,16 @@ flowchart TB
     end
 
     APP --> LOGGING
+    APP --> CFG
     APP --> REG
     APP --> LOGGER
     APP --> ASYNC
 
     LOGGING --> REG
     LOGGING --> LOGGER
+    CFG --> REG
+    CFG --> LEVEL
+    CFG --> ERR
     REG --> LOGGER
     REG --> ASYNC
 
@@ -168,6 +174,7 @@ flowchart BT
     ASYNCTYPES["ylog:async.types"]
     ASYNC["ylog:async"]
     REGISTRY["ylog:registry"]
+    CONFIG["ylog:config"]
     LOGGING["ylog:logging"]
     FACADE["ylog（主接口单元）"]
 
@@ -221,8 +228,11 @@ flowchart BT
     REGISTRY --> STDOUT
     LOGGING --> LOGGER
     LOGGING --> REGISTRY
+    CONFIG --> LEVEL
+    CONFIG --> REGISTRY
     FACADE --> BASE
     FACADE --> LOGGING
+    FACADE --> CONFIG
     FACADE --> REGISTRY
     FACADE --> ASYNC
     FACADE --> LOGGER
@@ -239,7 +249,9 @@ flowchart BT
 ```
 
 依赖保持单向：`level` / `clock.types` → `message` → `formatter` → `sink` → `logger.base` →
-`logger` / `async` → `registry` → `logging`。`staging` 只被 `logger` / `async` 使用；
+`logger` / `async` → `registry` → `logging`。`config` 与 `logging` 同层，只依赖 `level`
+与 `registry`：它把 `name=level` 折成 `Registry::set_level`，不自己碰 logger 内部。
+`staging` 只被 `logger` / `async` 使用；
 `clock` 是实现分区，只被 `formatter`、`logger.base` 与按日 sink 使用；公开面只导出
 `clock.types`。sink 家族内部，`sink.failure` / `sink.file.lifecycle` 是最底层支撑，
 `sink.file.target` 同时依赖两者，三个文件 sink 再依赖 target。`logging` 单独成区是为了
@@ -265,6 +277,7 @@ flowchart BT
 | `ManualPumpLogger` | [async.cppm](../../src/async.cppm) | 与 `AsyncLogger` 同一份队列/投递实现，消费方是调用线程（诊断接缝） | 生产代码 |
 | `QueueBarrier` | [async_queue.cppm](../../src/async_queue.cppm) | 有界队列、序号、溢出策略、停止排空 | 格式化与 I/O |
 | `Registry` | [registry.cppm](../../src/registry.cppm) | 按名称创建/接管/查找/摘除、default 槽位、控制面（level / flush / pattern） | 热路径写入 |
+| `load_env_levels` | [config.cppm](../../src/config.cppm) | `name=level` 解析、按名字扇出到 Registry、非法项汇总上报 | 自动读取、按 sink 配置 |
 
 ## 5. 运行时结构与线程模型
 
@@ -353,6 +366,8 @@ flowchart LR
    异步生产者线程上的格式化异常不受 worker 的异常守卫覆盖，会向 `log()` 调用方传播。
 7. **default 槽位不可摘除**：`drop("default")` 恒为 `false`，`drop_all()` 跳过它；替换
    （`replace_default_logger()`）只换槽位指向的对象，不动表项，旧对象交回调用方。
+8. **环境变量只在显式调用时生效**：`load_env_levels()` 是唯一读取环境变量的路径，Registry
+   构造不读；非法项与未知名字既不改任何级别，也不终止进程，只留一条限频上报。
 
 ## 7. 扩展点
 

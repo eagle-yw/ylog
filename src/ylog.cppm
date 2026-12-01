@@ -17,4 +17,5 @@ export import :logger.base;
 export import :logger;
 export import :async;
 export import :registry;
+export import :config;
 export import :logging;

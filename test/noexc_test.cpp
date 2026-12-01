@@ -3,6 +3,9 @@
 // 以及热路径失败交给 err_handler。
 // 不使用 gtest：gtest 的 GTEST_HAS_EXCEPTIONS 口径须与整份库一致，混用会引入 ODR 风险。
 
+// 环境变量的设值与恢复与 config_test 共用一份平台分支。
+#include "env_support.hpp"
+
 import std;
 import ylog;
 
@@ -190,6 +193,21 @@ auto generic_sinks_behave() -> void {
     check(seen == "generic\n", "callback sink receives the formatted line");
     auto lines = store.last(2);
     check(lines.size() == 1 && lines[0] == "generic\n", "ring buffer sink stores the line");
+}
+
+// 环境变量级别在无异常构建下同样只上报、不终止：非法项被跳过，合法项照常生效。
+// 这正是「拼错一个环境变量不该杀掉宿主程序」的落点——配置失败会终止进程，所以
+// 运行期输入必须在进入配置面之前就被分成「能配的」与「上报的」两类。
+auto env_levels_behave() -> void {
+    auto& registry = ylog::Registry::instance();
+    auto logger = registry.create(ylog::LoggerConfig{.name = "noexc-env"});
+
+    auto guard = test_env::Guard{"YLOG_LEVEL"};
+    guard.set("noexc-env=Debug,noexc-env=Verbose");
+    ylog::load_env_levels();
+
+    check(logger->level() == ylog::Level::Debug, "env levels apply the legal entry");
+    check(registry.drop("noexc-env"), "env levels leave the registry untouched");
 }
 
 // 无异常构建下配置失败是 assert + println + terminate：断言只表达前置条件，
@@ -513,6 +531,7 @@ auto main() -> int {
 
     reports_hot_path_failure();
     mdc_behaves();
+    env_levels_behave();
     universal_sinks_behave();
     logger_public_surface_behaves();
     generic_sinks_behave();
