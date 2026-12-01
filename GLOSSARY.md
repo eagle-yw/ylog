@@ -126,3 +126,6 @@ _Avoid_: 日志管理器、factory
 
 **Default 槽位**：Registry 中名为 `default` 的常驻条目，由 `Registry::default_logger()` 独家懒创建，初始 Sink Set 就是一个 `StdoutSink`；不可摘除，自由函数经它落到槽位当前对象。`Registry::replace_default_logger()` 可替换或安装它：新句柄装进槽位、旧句柄交回调用方且不被销毁也不被改写，热路径经 Registry 内部一个原子指针缓存切到新对象（自由函数分区不再缓存引用）。`default` 是**保留名**：它先于槽位创建生效，`create` / `create_async` / `adopt` 带这个名字都无条件拒绝且不留槽位，而 `contains("default")` 在首次使用前仍为 `false`。
 _Avoid_: 全局 logger、根 logger、默认实例
+
+**环境变量级别**：`ylog::load_env_levels(std::string_view var = "YLOG_LEVEL")` 是唯一从环境变量读级别的入口，格式 `name=level,name=level`（两侧空白不算内容，级别名大小写不敏感，同名项后者覆盖前者）。只在显式调用时读一次，Registry 构造不自动读取——时机归调用方，默认路径因此不变。非法项与未知级别跳过、汇总成一条经默认 ErrorHandler 上报（stderr，约每秒一条），未知 logger 名跳过，两者都不终止进程；合法项照常生效。`default` 与其它名字同等对待，槽位尚未创建时由它懒创建。
+_Avoid_: 配置加载、env config、YLOG_LEVEL 开关

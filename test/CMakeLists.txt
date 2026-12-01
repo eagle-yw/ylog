@@ -35,6 +35,7 @@ add_executable(unit_test
     clock_test.cpp
     async_logger_test.cpp
     registry_test.cpp
+    config_test.cpp
     sink_test.cpp
     sink_ostream_test.cpp
     sink_color_test.cpp

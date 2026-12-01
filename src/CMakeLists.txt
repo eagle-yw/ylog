@@ -12,6 +12,7 @@ set(YLOG_MODULE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/async.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/async_queue.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/registry.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/config.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/logging.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/detail/errors.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/detail/platform.cppm
