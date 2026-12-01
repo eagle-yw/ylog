@@ -64,6 +64,29 @@ auto mdc_behaves() -> void {
     check(out == "[] hello\n", "empty MDC renders as nothing");
 }
 
+// 回溯在无异常构建下同样可用：捕获、重放与关闭都不依赖异常。
+auto backtrace_behaves() -> void {
+    auto out = std::string{};
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "noexc-backtrace",
+        .sinks = ylog::make_sinks(ylog::AnySink{Capture{&out}, "%v"}),
+    });
+
+    logger.enable_backtrace(2);
+    logger.info({}, "one");
+    logger.info({}, "two");
+    logger.info({}, "three");
+
+    out.clear();
+    logger.dump_backtrace();
+    check(out == "two\nthree\n", "backtrace replays the most recent entries");
+
+    logger.disable_backtrace();
+    out.clear();
+    logger.dump_backtrace();
+    check(out.empty(), "disabled backtrace dumps nothing");
+}
+
 // 热路径失败必须走 err_handler，而不是 throw / terminate。
 auto reports_hot_path_failure() -> void {
     if (!std::filesystem::exists("/dev/full")) {
@@ -532,6 +555,7 @@ auto main() -> int {
     reports_hot_path_failure();
     mdc_behaves();
     env_levels_behave();
+    backtrace_behaves();
     universal_sinks_behave();
     logger_public_surface_behaves();
     generic_sinks_behave();

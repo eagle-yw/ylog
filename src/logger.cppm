@@ -50,6 +50,8 @@ public:
         auto staging = detail::borrowed_staging{};
         detail::produce(staging, level, name(), location, *current_clock(), format,
                         std::forward<Args>(args)...);
+        // 回溯条目在 sink 写出之前捕获：被 sink 级别挡下的记录同样进环。
+        record_backtrace(staging.view());
         sink_set().write(staging.view());
         staging.reclaim();
         // flush_on：同步路径在写出后立刻落盘；flush 失败照常向调用方抛出。

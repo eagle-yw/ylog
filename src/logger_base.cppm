@@ -5,6 +5,7 @@ import :level;
 import :message;
 import :formatter;
 import :sink;
+import :backtrace;
 import :clock.types;
 import :clock;
 import :detail.errors;
@@ -75,6 +76,20 @@ public:
         return FlushRequest{.level = msg_level};
     }
 
+    // 回溯：把最近 capacity 条记录留成拥有型副本，dump_backtrace() 时按捕获顺序重放。
+    //
+    // 「写入点是 log() 内部、sink 写出之前」是它和 sink 级别的关系所在：被 sink 挡下的
+    // 记录同样进环，级别与 pattern 只在 dump 时由各 sink 施加。未开启时热路径只多一次
+    // 标志读（relaxed），不取锁、不分配。开启会丢弃既有条目；容量为 0 是配置错误。
+    auto enable_backtrace(std::size_t capacity) -> void { backtrace_.enable(capacity); }
+    auto disable_backtrace() -> void { backtrace_.disable(); }
+
+    // 在调用线程同步写 sink：不进异步队列，因此与 flush 屏障无关，也不自己触发 flush。
+    // 不清空环——重复 dump 得到同一批记录，直到被新的捕获覆盖或 disable_backtrace()。
+    auto dump_backtrace() -> void {
+        backtrace_.dump([this](const Message& message) { sinks_.write(message); });
+    }
+
     // 为所有 sink 设置 pattern（扇出）。
     auto set_pattern(std::string_view pattern) -> void { sinks_.set_pattern(pattern); }
 
@@ -134,6 +149,14 @@ protected:
     // 写入路径的入口：同步直写，或异步带失败回调。
     auto sink_set() -> detail::SinkSet& { return sinks_; }
 
+    // 回溯的捕获点：两条 log() 在把消息交给 sink 之前各调一次，未开启时只有一次标志读。
+    // 「先捕获、后写出」是这条接缝的全部约定，也是回溯能看到被 sink 级别挡下的记录的原因。
+    auto record_backtrace(const Message& message) -> void {
+        if (backtrace_.enabled()) {
+            backtrace_.record(message);
+        }
+    }
+
     // 取时的来源，而不是取时结果：同步路径把时钟交给 Message，只有真正读时间戳的
     // formatter 才会触发一次读取；异步路径在生产者线程立即读一次（见 OwnedMessage）。
     // 时钟实现必须线程安全，且活过所有引用它的消息。
@@ -146,6 +169,7 @@ private:
     std::atomic<Level> level_;
     std::atomic<Level> flush_level_{Level::Off};
     detail::SinkSet sinks_;
+    detail::backtrace_buffer backtrace_;
     std::unique_ptr<TimestampClock> clock_;
 };
 

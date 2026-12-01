@@ -104,6 +104,15 @@ ctest --test-dir out/build/gcc16-noexc --output-on-failure
 异常开启的构建默认还会编一份 `ylog_noexc` 并用同一个自检程序覆盖，
 单次 `ctest` 就能同时验证两种模式（`YLOG_BUILD_NOEXC_TESTS=OFF` 可关闭）。
 
+并发契约（队列、回溯的捕获与 dump 等）用 ThreadSanitizer 验证，preset 已带
+`-fsanitize=thread -g -O1`：
+
+```sh
+cmake --preset gcc16-tsan
+cmake --build --preset gcc16-tsan
+ctest --test-dir out/build/gcc16-tsan --output-on-failure
+```
+
 ## 基准测试
 
 `bench/` 是 spdlog 1.17.0 `bench/` 的对应物，默认不构建（`YLOG_BUILD_BENCH=OFF`）。
@@ -129,7 +138,8 @@ cmake --build --preset gcc16-bench --target bench_throughput bench_async bench_l
 | `bench_io` | 无 | 写盘路径分解：`ofstream` / `fwrite` / `write(2)` 原语、`FileSink` 单条写、`Logger` 端到端（`%v` 与默认 pattern 对照）|
 
 Google Benchmark 优先取系统包，缺失时由 FetchContent 拉 v1.9.1。两处刻意差异：
-ylog 没有 backtrace 与编译期关闭的宏，相应场景缺省；组件的 sink 集合在创建期定型，
+ylog 没有编译期关闭的宏，该场景缺省（回溯有开启态场景，关闭态就是 `null_sink_st`：
+它只多一次标志读，两行同量级即「关闭时无可观测开销」）；组件的 sink 集合在创建期定型，
 基准因此把待测 sink 直接传进 `LoggerConfig` / `AsyncLoggerConfig`，不存在「先装一个
 默认 sink 再换掉」这一步。日志文件落在**当前工作目录**的 `bench_logs/`。
 

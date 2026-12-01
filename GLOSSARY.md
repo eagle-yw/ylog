@@ -73,6 +73,9 @@ _Avoid_: 记录器实例、log object
 **AsyncLogger**：把 Message 入队、由工作线程投递给 Sink 的 Logger。
 _Avoid_: 异步记录器、async sink
 
+**回溯**：`BasicLogger` 上的可选固定容量缓存，公开面是 `enable_backtrace(n)` / `disable_backtrace()` / `dump_backtrace()`。捕获点在 `log()` 内部、sink 写出之前：每条通过 logger 级别闸门的记录留一份拥有型副本（文本、来源字符串、MDC 快照、线程 id、时间戳），因此被 sink 级别挡下的记录同样进环。`dump_backtrace()` 在调用线程按捕获顺序把最近 n 条重放到 sink 集合——级别与 pattern 此时才由各 sink 施加，不经过异步队列，不触发 flush，也不清空环（重复 dump 得到同一批记录，直到被新捕获覆盖或关闭）。未开启时热路径只多一次标志读，不取锁、不分配。
+_Avoid_: backtracer、环形日志缓冲、replay buffer
+
 **诊断接缝**：公开面上只为测试与诊断存在的成员，不构成稳定接口，默认路径不读取：`Registry` 默认构造、`ManualPumpLogger`（异步组件的调用线程消费 adapter）、`pending_flush_requests()` 与 `diagnostics()`。生产代码不得依赖它们；新增同类成员必须先评审核准并在此登记。
 _Avoid_: 测试接口、debug API、后门
 

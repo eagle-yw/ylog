@@ -5,7 +5,8 @@
 //   bench_latency full                 # 追加文件 / 轮转 / 按日 sink 与多线程变体
 //   bench_latency --benchmark_filter=null_sink_st
 //
-// 与 spdlog 的差异：ylog 没有 backtrace 与编译期关闭的宏，故缺少这两类场景；
+// 与 spdlog 的差异：ylog 没有编译期关闭的宏，故缺少该场景。backtrace 有开启态场景；
+// 关闭态就是 null_sink_st（它只多一次标志读），两者同量级即「关闭时无可观测开销」。
 // 运行期关闭（Level::Off）保留，它量的是 should_log 的守门成本。
 //
 // 与 bench_throughput 一样，所有场景统一 pattern "%v"：本程序量的是 sink 路径，
@@ -158,6 +159,14 @@ int main(int argc, char* argv[]) {
             ->Unit(benchmark::kMicrosecond);
         benchmark::RegisterBenchmark("null_sink_st (long message)",
                                      bench_long_message<ylog::Logger>, null_st)
+            ->Unit(benchmark::kMicrosecond);
+
+        // 回溯开启态：每条记录多一次拥有型复制（文本 + MDC + 来源）与一次分配。
+        // 环容量取 8，与 spdlog 的 backtrace 基准同量级。
+        auto* backtrace_st = keep(owners, bench::make_logger("backtrace_st", bench::null_sink()));
+        backtrace_st->enable_backtrace(8);
+        benchmark::RegisterBenchmark("null_sink_st (backtrace on)", bench_logger<ylog::Logger>,
+                                     backtrace_st)
             ->Unit(benchmark::kMicrosecond);
 
         auto* null_mt = keep(owners, bench::make_logger("null_mt", bench::null_sink()));

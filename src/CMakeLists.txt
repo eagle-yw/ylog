@@ -5,6 +5,7 @@ set(YLOG_MODULE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/mdc.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/message.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/staging.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/backtrace.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/formatter.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/logger_base.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/logger.cppm

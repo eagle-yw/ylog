@@ -1,7 +1,7 @@
 // 基准程序的公共支撑：计时、结果输出、组件构造与文件校验。
 //
 // 只放四个程序都要用的东西。各程序的度量场景按 spdlog 1.17.0 的 bench/ 对齐，
-// 差异（无 backtrace、有 OverflowPolicy 三态）在各自文件顶部说明。
+// 差异（无编译期关闭的宏、有回溯与 OverflowPolicy 三态）在各自文件顶部说明。
 
 export module bench.support;
 

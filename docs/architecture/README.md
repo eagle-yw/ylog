@@ -69,6 +69,7 @@ flowchart TB
         FAILURE["ylog:sink.failure<br/>failure_reporter / failure_policy"]
         TARGET["ylog:sink.file.target<br/>路径 / 流 / 轮转顺序 / 重试"]
         LIFE["ylog:sink.file.lifecycle<br/>父目录 / 流打开 / 失败文案"]
+        BT["ylog:backtrace<br/>回溯环：捕获点复制 + dump 重放"]
     end
 
     APP --> LOGGING
@@ -92,6 +93,8 @@ flowchart TB
     STAGING --> MSG
     STAGING --> LEVEL
     BASE --> SINKSET
+    BASE --> BT
+    BT --> MSG
     BASE --> MSG
     LOGGER --> MSG
 

@@ -437,6 +437,36 @@ public:
         }
     }
 
+    // 从一条 Message 视图复制出拥有型副本（回溯条目用）。与 attach() 的区别是来源：
+    // 那里是「生产者刚写完文本」，这里是「已经有一条消息，要留一份活得比它久的副本」。
+    // 因此来源字符串无条件复制——覆盖型来源的「稳定」只对原消息的投递期成立，副本的
+    // 生命周期与它无关。取时也在复制点完成：副本可能晚于来源携带的惰性时钟被读取。
+    auto assign(const Message& message) -> void {
+        auto text = message.formatted();
+        auto window = text_.window(text.size());
+        std::memcpy(window.data(), text.data(), text.size());
+        text_.commit(text.size());
+
+        mdc_.assign(message.mdc_context());
+
+        // 两个副本都置为「已就位」，view() 才会按本对象持有的字符串重建来源；
+        // 空字符串同样如此，否则会退回借用原消息的视图。
+        if (!file_) {
+            file_.emplace();
+        }
+        file_->assign(message.location().file());
+        if (!function_) {
+            function_.emplace();
+        }
+        function_->assign(message.location().function());
+
+        fields_.emplace(message.fields());
+        fields_->location = SourceLocation::stable(
+            std::string_view(*file_), fields_->location.line(), std::string_view(*function_));
+        fields_->mdc = mdc_.view();
+        fields_->timestamp = Timestamp::from_wall_clock(message.timestamp());
+    }
+
     auto window(std::size_t minimum) -> std::span<char> { return text_.window(minimum); }
     auto grow(std::size_t needed) -> std::span<char> { return text_.grow(needed); }
     auto commit(std::size_t used) -> void { text_.commit(used); }

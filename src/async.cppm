@@ -253,6 +253,8 @@ public:
         auto staging = detail::owned_staging{};
         detail::produce(staging, level, name(), location, *current_clock(), format,
                         std::forward<Args>(args)...);
+        // 回溯条目在生产者线程捕获：worker 的线程局部上下文与 MDC 都与这条记录无关。
+        record_backtrace(staging.owned().view());
         // 「是否触发 flush」由基类一次回答，队列只负责把请求落到序号点。
         delivery_.submit(staging.owned(), flush_request(level));
     }
@@ -315,6 +317,8 @@ public:
         auto staging = detail::owned_staging{};
         detail::produce(staging, level, name(), location, *current_clock(), format,
                         std::forward<Args>(args)...);
+        // 与 AsyncLogger::log 同一个捕获点（见 :async 的注释）。
+        record_backtrace(staging.owned().view());
         delivery_.submit(staging.owned(), flush_request(level));
     }
 
