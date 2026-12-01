@@ -319,6 +319,7 @@ sequenceDiagram
 - 槽位常驻：`drop("default")` 返回 `false`，`drop_all()` 跳过它。
 - 槽位可替换：`replace_default_logger()` 装进新句柄、交回旧句柄；替换既不销毁也不改写旧对象，
   所以替换之前取到的引用在调用方握着旧句柄期间仍然有效。
+- Registry 不保活旧对象：所有权随交回的句柄回到调用方，句柄一丢，替换前取到的引用随之作废。
 
 ## 7. Registry：创建、接管与摘除
 

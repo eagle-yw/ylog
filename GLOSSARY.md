@@ -13,10 +13,10 @@ _Avoid_: 日志条目、LogEntry、record
 **MessageFields**：一条记录的元信息聚合（`Level`、logger 名、`SourceLocation`、`Timestamp`、线程 id、MDC 快照），公开只读构造与访问。`Message` 与拥有型消息用它交换元信息，不参与文本所有权。
 _Avoid_: 消息头、header、metadata
 
-**MDC**：线程局部的映射诊断上下文。`ylog::mdc::put` / `get` / `get_context` / `clear` 维护当前线程的 `key:value` 集合，按 key 升序渲染为 `k1:v1 k2:v2`（与 spdlog 的 `std::map` 同序）；空上下文不分配、不引用计数、不做原子操作。`%&` 输出它，且每条 `key:value` 各自参与 padding；`%+` 在上下文非空时插入 `[k1:v1 k2:v2] ` 段。`clear()` 只清空当前线程，不影响已入队的消息。
+**MDC**：线程局部的映射诊断上下文。`ylog::mdc::put` / `get` / `get_context` / `clear` 维护当前线程的 `key:value` 集合，`snapshot()` 另外交出它的只读视图（见「MDC 快照」），按 key 升序渲染为 `k1:v1 k2:v2`（与 spdlog 的 `std::map` 同序）；空上下文不分配、不引用计数、不做原子操作。`%&` 输出它，且每条 `key:value` 各自参与 padding；`%+` 在上下文非空时插入 `[k1:v1 k2:v2] ` 段。三种渲染共用同一条 `key:value` 拼法，分隔符与 padding 各自决定。`clear()` 只清空当前线程，不影响已入队的消息。
 _Avoid_: 诊断上下文、context map、MDC 容器
 
-**MDC 快照**：一条 `Message` 在构造点捕获的 MDC 视图（`MdcSnapshot`）。同步路径借用线程局部上下文，异步路径由拥有型消息复制副本，因此 worker 线程输出的是生产者上下文而不是自己的线程局部状态。
+**MDC 快照**：一条 `Message` 在构造点捕获的 MDC 视图（`MdcSnapshot`），元素是 `MdcField` 给出的 `key` / `value` 借用视图；捕获入口是 `ylog::mdc::snapshot()`，随 `MessageFields` 公开只读交出。同步路径借用线程局部上下文，异步路径由拥有型消息复制副本，因此 worker 线程输出的是生产者上下文而不是自己的线程局部状态。
 _Avoid_: 上下文副本、context 快照
 
 **SourceLocation**：一条日志产生处的源文件、行号与函数信息。生命周期由两种构造形态表达：`stable()`（`std::source_location` 的静态存储，或拥有型消息里的副本）与 `borrowed()`（只活到 `log()` 返回，异步路径据此复制）；改来源的 setter 会把形态变为借用。
@@ -127,7 +127,7 @@ _Avoid_: 丢弃统计、溢出次数
 **Registry**：按名称管理 `Logger` 实例的集中位置，负责创建、接管、查找与移除；创建是 sink 集合的定型点。表项由 `shared_ptr` 持有，`create` / `get` 交出共享句柄；`adopt` 接管调用方已经构造好的同步 `Logger`，按对象自己的名字进表、不复制也不改写，异步组件不在其列（worker 生命周期与配置封板另议）。`drop` 只摘除表项，最后一个句柄释放时才析构。已占用的名字（含保留名 `default`）一律拒绝，创建与接管共用这一条后置条件。控制面（`set_level` / `set_pattern` / `flush_all`）经 `detail::logger_control` 对所有条目各走一圈，不再为同步 / 异步各写一份分支。
 _Avoid_: 日志管理器、factory
 
-**Default 槽位**：Registry 中名为 `default` 的常驻条目，由 `Registry::default_logger()` 独家懒创建，初始 Sink Set 就是一个 `StdoutSink`；不可摘除，自由函数经它落到槽位当前对象。`Registry::replace_default_logger()` 可替换或安装它：新句柄装进槽位、旧句柄交回调用方且不被销毁也不被改写，热路径经 Registry 内部一个原子指针缓存切到新对象（自由函数分区不再缓存引用）。`default` 是**保留名**：它先于槽位创建生效，`create` / `create_async` / `adopt` 带这个名字都无条件拒绝且不留槽位，而 `contains("default")` 在首次使用前仍为 `false`。
+**Default 槽位**：Registry 中名为 `default` 的常驻条目，由 `Registry::default_logger()` 独家懒创建，初始 Sink Set 就是一个 `StdoutSink`；不可摘除，自由函数经它落到槽位当前对象。`Registry::replace_default_logger()` 可替换或安装它：新句柄装进槽位、旧句柄交回调用方且不被销毁也不被改写，热路径经 Registry 内部一个原子指针缓存切到新对象（自由函数分区不再缓存引用）。Registry 不保活旧对象——所有权随交回的句柄回到调用方，替换前取到的裸引用有效期等于调用方握着旧句柄的时间。`default` 是**保留名**：它先于槽位创建生效，`create` / `create_async` / `adopt` 带这个名字都无条件拒绝且不留槽位，而 `contains("default")` 在首次使用前仍为 `false`。
 _Avoid_: 全局 logger、根 logger、默认实例
 
 **环境变量级别**：`ylog::load_env_levels(std::string_view var = "YLOG_LEVEL")` 是唯一从环境变量读级别的入口，格式 `name=level,name=level`（两侧空白不算内容，级别名大小写不敏感，同名项后者覆盖前者）。只在显式调用时读一次，Registry 构造不自动读取——时机归调用方，默认路径因此不变。非法项与未知级别跳过、汇总成一条经默认 ErrorHandler 上报（stderr，约每秒一条），未知 logger 名跳过，两者都不终止进程；合法项照常生效。`default` 与其它名字同等对待，槽位尚未创建时由它懒创建。
