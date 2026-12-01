@@ -16,15 +16,14 @@ export struct MdcField {
 export class MdcSnapshot {
 public:
     MdcSnapshot() = default;
-    MdcSnapshot(const MdcField* fields, std::size_t count) : fields_(fields), count_(count) {}
+    explicit MdcSnapshot(std::span<const MdcField> fields) : fields_(fields) {}
 
-    auto empty() const -> bool { return count_ == 0; }
-    auto size() const -> std::size_t { return count_; }
-    auto fields() const -> std::span<const MdcField> { return {fields_, count_}; }
+    auto empty() const -> bool { return fields_.empty(); }
+    auto size() const -> std::size_t { return fields_.size(); }
+    auto fields() const -> std::span<const MdcField> { return fields_; }
 
 private:
-    const MdcField* fields_{nullptr};
-    std::size_t count_{0};
+    std::span<const MdcField> fields_{};
 };
 
 namespace detail {
@@ -57,7 +56,7 @@ public:
         views_.clear();
     }
 
-    auto snapshot() const -> MdcSnapshot { return {views_.data(), views_.size()}; }
+    auto snapshot() const -> MdcSnapshot { return MdcSnapshot{views_}; }
 
 private:
     auto rebuild_views() -> void {

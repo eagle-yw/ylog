@@ -117,12 +117,9 @@ public:
 
     // 创建并注册同步 logger。名字已存在（含保留名 default）时抛。
     auto create(LoggerConfig config) -> std::shared_ptr<Logger> {
-        if (DefaultSlot::is_reserved(config.name)) {
-            ylog::detail::errors::fail_config<std::invalid_argument>(
-                std::format("{} 是保留名，只能经 Registry::default_logger() 获得，"
-                            "或用 Registry::replace_default_logger() 替换",
-                            config.name));
-        }
+        DefaultSlot::reject_reserved(
+            config.name,
+            "只能经 Registry::default_logger() 获得，或用 Registry::replace_default_logger() 替换");
         std::lock_guard lock(mutex_);
         auto name = config.name;
         if (entries_.contains(name)) {
@@ -136,6 +133,8 @@ public:
     }
 
     // 接管外部已经构造好的同步 logger：按它自己的名字进表，此后 get(name) 交回同一个对象。
+    // 只接受同步 Logger——AsyncLogger 与 Logger 没有共同的可转换基类，异步组件因此在
+    // 类型层面就被拒绝，不需要额外的运行期判断。
     // 名字是对象的一部分（日志行里带的就是它），所以不另收一个名字参数——键与输出里的名字
     // 不一致，只会让人以为表里有两个组件。
     //
@@ -150,11 +149,9 @@ public:
         // 名字先复制一份再动句柄：视图指着对象内部，和 std::move(logger) 放进同一个实参表
         // 就依赖了未指定的求值顺序。
         auto name = std::string(logger->name());
-        if (DefaultSlot::is_reserved(name)) {
-            ylog::detail::errors::fail_config<std::invalid_argument>(
-                "default 是保留名，只能经 Registry::default_logger() 获得，"
-                "或用 Registry::replace_default_logger() 替换");
-        }
+        DefaultSlot::reject_reserved(
+            name,
+            "只能经 Registry::default_logger() 获得，或用 Registry::replace_default_logger() 替换");
         std::lock_guard lock(mutex_);
         if (entries_.contains(name)) {
             ylog::detail::errors::fail_config<std::invalid_argument>(
@@ -168,8 +165,8 @@ public:
     // 热路径也不必为每次取用做一次引用计数。
     //
     // 快路径读 default_current_，不取锁：这个指针只在槽位创建与替换时写入，读到的
-    // 永远是槽位此刻持有的那个对象。替换之前取到的引用不在此列——旧对象的死活归
-    // 调用方手里那份旧句柄（见类头注释的引用契约）。
+    // 永远是槽位此刻持有的那个对象。替换之前取到的引用同样有效：旧对象由
+    // retired_defaults_ 保活到 Registry 析构（见 replace_default_logger）。
     auto default_logger() -> Logger& {
         if (auto* current = default_current_.load(std::memory_order_acquire)) {
             return *current;
@@ -180,9 +177,9 @@ public:
         return obtained;
     }
 
-    // 替换默认槽位：交出的句柄成为新的默认 logger，旧句柄原样交回——替换不销毁也不
-    // 改写旧对象，它的死活从此归调用方手里的那份句柄。槽位尚未懒创建时本函数就是安装，
-    // 此时没有旧句柄，返回空。
+    // 替换默认槽位：交出的句柄成为新的默认 logger，旧句柄原样交回。替换不销毁也不改写
+    // 旧对象；它同时由 Registry 保活到析构，因此替换前取到的引用不会悬垂，调用方手里的
+    // 旧句柄仍可继续使用。槽位尚未懒创建时本函数就是安装，此时没有旧句柄，返回空。
     //
     // 空句柄是调用方违约：槽位必须始终指向一个对象，拒绝时不留下任何改动。
     // 这是配置期操作，与 create 一样抛；日志热路径不经过这里。
@@ -192,7 +189,8 @@ public:
                 "replace_default_logger 需要一个非空句柄：槽位必须指向一个对象");
         }
         std::lock_guard lock(mutex_);
-        return DefaultSlot::replace(entries_, std::move(logger), default_current_);
+        return DefaultSlot::replace(entries_, std::move(logger), default_current_,
+                                    retired_defaults_);
     }
 
     // 创建异步组件。保留名 default 与任何已占用的名字都拒绝。
@@ -200,10 +198,7 @@ public:
         // 保留名必须在查表之前拒绝：槽位尚未懒创建时 entries_ 里没有 default，只查
         // 「名字是否已占用」会放行；此后 drop("default") 恒 false、drop_all() 跳过它，
         // 这个异步组件就再也摘不掉、排不空。
-        if (DefaultSlot::is_reserved(name)) {
-            ylog::detail::errors::fail_config<std::invalid_argument>(
-                "default 是保留名，只能作为同步 logger 经 default_logger() 获得");
-        }
+        DefaultSlot::reject_reserved(name, "只能作为同步 logger 经 default_logger() 获得");
         std::lock_guard lock(mutex_);
         if (entries_.contains(name)) {
             ylog::detail::errors::fail_config<std::invalid_argument>(
@@ -371,6 +366,15 @@ private:
             return name == default_logger_name;
         }
 
+        // 三条入口（create / adopt / create_async）共用的拒绝分支：只换 hint，
+        // 前缀与异常类型唯一一份，避免三处各写一遍而逐渐漂移。
+        static auto reject_reserved(std::string_view name, std::string_view hint) -> void {
+            if (is_reserved(name)) {
+                ylog::detail::errors::fail_config<std::invalid_argument>(
+                    std::format("{} 是保留名，{}", name, hint));
+            }
+        }
+
         // 懒创建：调用方持锁。已存在则返回既有实例；不存在则定型 sink 集合
         // 后插入，不预占空条目。
         static auto obtain(Table& entries) -> Logger& {
@@ -399,7 +403,9 @@ private:
         // set_pattern / flush_all 因此立刻作用于新对象。
         static auto replace(Table& entries,
                             std::shared_ptr<Logger> logger,
-                            std::atomic<Logger*>& current) -> std::shared_ptr<Logger> {
+                            std::atomic<Logger*>& current,
+                            std::vector<std::shared_ptr<Logger>>& retired)
+            -> std::shared_ptr<Logger> {
             auto previous = std::shared_ptr<Logger>{};
             auto it = entries.find(default_logger_name);
             if (it != entries.end()) {
@@ -411,6 +417,11 @@ private:
                                       Entry::for_sync(std::move(logger)))
                          .first;
             }
+            // 旧对象在这里只交出、不销毁：热路径可能已经取到指向它的裸指针，
+            // 由 Registry 保活到进程结束，替换前取得的引用因此永不悬垂。
+            if (previous) {
+                retired.push_back(previous);
+            }
             current.store(it->second.synchronous.get(), std::memory_order_release);
             return previous;
         }
@@ -419,9 +430,11 @@ private:
 private:
     Table entries_;
     // 热路径的当前默认对象：所有权仍在 entries_ 里，这里只是一份指针缓存。
-    // 只在槽位创建与替换时写，读侧无锁——代价是替换前取到的引用要靠调用方握着
-    // 旧句柄保活（见类头注释的引用契约）。
+    // 只在槽位创建与替换时写，读侧无锁。
     std::atomic<Logger*> default_current_{nullptr};
+    // 被替换下来的默认 logger：热路径可能仍持有指向它们的裸指针，因此保活到 Registry
+    // 析构。替换是配置期低频操作，累积量可忽略；重复替换同一句柄只会多一份引用计数。
+    std::vector<std::shared_ptr<Logger>> retired_defaults_;
     mutable std::mutex mutex_;
 };
 

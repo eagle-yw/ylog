@@ -730,7 +730,7 @@ public:
 private:
     auto format_value(const Message& msg, render_context&, std::string& dest) const
         -> void override {
-        auto fields = msg.mdc_context().fields();
+        auto fields = msg.mdc_snapshot().fields();
         if (fields.empty()) {
             scoped_padder pad(dest, info_, 0);
             return;
@@ -826,7 +826,7 @@ private:
         }
 
         // 与 spdlog 一致：MDC 非空时插入 `[k1:v1 k2:v2] `，且不受 padding 影响。
-        if (auto fields = msg.mdc_context().fields(); !fields.empty()) {
+        if (auto fields = msg.mdc_snapshot().fields(); !fields.empty()) {
             dest.push_back('[');
             for (auto index = std::size_t{0}; index < fields.size(); ++index) {
                 if (index != 0) {

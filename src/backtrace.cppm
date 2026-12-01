@@ -10,6 +10,8 @@
 // - 写入环不受 sink 级别过滤；级别与 pattern 只在 dump 时由各 sink 施加。
 // - dump 在调用线程同步写 sink：不进异步队列，不与 flush 屏障纠缠，也不自己触发 flush。
 //   它与异步 worker 并发写同一批 sink 是安全的（每 sink 一把锁），相对顺序不作保证。
+// - 捕获会强制取时（拥有型消息需要时间戳），所以开启回溯后，纯文本 pattern 的惰性取时
+//   优化不再生效。这是回溯要准确时间的代价，且只在开启时发生。
 module ylog:backtrace;
 
 import std;
@@ -47,12 +49,14 @@ public:
     // 关闭：先落标志再清槽位。并发的 record 在锁内看到空槽位后直接丢弃那一条。
     auto disable() -> void {
         enabled_.store(false, std::memory_order_relaxed);
-        auto lock = std::lock_guard(mutex_);
-        // 与锁交换而不是原地 clear：条目在锁外析构，释放不占环的锁。
+        // retired 先于作用域声明：lock 先析构、retired 后析构，条目因此在锁外释放。
         auto retired = std::vector<std::shared_ptr<OwnedMessage>>{};
-        retired.swap(slots_);
-        next_ = 0;
-        size_ = 0;
+        {
+            auto lock = std::lock_guard(mutex_);
+            retired.swap(slots_);
+            next_ = 0;
+            size_ = 0;
+        }
     }
 
     // 热路径唯一的前置判断：false 时不取锁、不分配。
@@ -61,8 +65,17 @@ public:
     // 捕获一条记录。调用方已经确认 enabled()。
     auto record(const Message& message) -> void {
         // 复制在锁外：多生产者下锁只保护槽位，不承担分配与拷贝的串行化。
-        auto entry = std::make_shared<OwnedMessage>();
-        entry->assign(message);
+        // 回溯是 log() 内的旁路，分配失败只能丢掉这一条——异常不能穿出日志热路径。
+        auto entry = std::shared_ptr<OwnedMessage>{};
+        auto captured = ylog::detail::errors::guard_call(
+            [&entry, &message] {
+                entry = std::make_shared<OwnedMessage>();
+                entry->assign(message);
+            },
+            [](std::string_view) {});
+        if (!captured) {
+            return;
+        }
         auto lock = std::lock_guard(mutex_);
         // 标志读到 true 与 disable() 清空槽位之间无法原子化；唯一的不变量是「不写坏环」，
         // 因此这里丢掉这一条，而不是去写空槽位。

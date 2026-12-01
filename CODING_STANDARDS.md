@@ -25,7 +25,7 @@
 
 ## 命名
 
-- 类型与公开枚举值 PascalCase（`Level::Warning`、`OverflowPolicy::Block`）；自由函数、常量、`detail` 内的实现枚举 snake_case（`level_count`、`side::left`）；成员函数使用尾置返回类型 `auto f(...) -> T`。
+- 类型与公开枚举值 PascalCase（`Level::Warning`、`OverflowPolicy::Block`）；自由函数、常量、`detail` 内的实现枚举 snake_case（`level_count`、`side::left`）；`detail` 内的实现类型同样可用 snake_case（`owned_text`、`mdc_storage`），公开类型一律 PascalCase；成员函数使用尾置返回类型 `auto f(...) -> T`。
 - 模块名 `ylog:<sub>`，内部细节放入 `detail`。
 - 保留中文注释；命名与 `GLOSSARY.md` 的术语一致。
 
@@ -33,4 +33,4 @@
 
 - 每个行为以 TDD 红-绿切片推进：先写失败测试，再实现。
 - 新行为必须有穿过公开接口的测试；`detail` 内部行为可用内部接缝测试。
-- `ctest` 必须全绿；当前不设覆盖率门槛。
+- `ctest` 必须全绿；行覆盖率门槛 85%，命令与口径见 README「覆盖率」一节。

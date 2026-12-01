@@ -345,6 +345,27 @@ TEST(RegistryTest, ReplacingDefaultLeavesPreviousLoggerUsable) {
     EXPECT_EQ(old_output, "still alive\n");
 }
 
+// 替换前取到的引用必须一直有效：Registry 保活旧对象，即使调用方丢掉了旧句柄。
+TEST(RegistryTest, ReplacingDefaultKeepsPriorReferenceValid) {
+    auto guard = DefaultSlotGuard{};
+    auto& registry = guard.registry;
+
+    auto old_output = std::string{};
+    auto old_logger = capturing_logger("pinned-default", &old_output);
+    registry.replace_default_logger(old_logger);
+
+    // 热路径视角：只留下引用，不持有句柄。
+    auto& pinned = registry.default_logger();
+    auto next_output = std::string{};
+    auto previous = registry.replace_default_logger(capturing_logger("next-default", &next_output));
+    previous.reset();  // 调用方丢弃旧句柄，旧对象只剩 Registry 的保活
+
+    EXPECT_EQ(pinned.name(), "pinned-default");
+    pinned.info({}, "through old reference");
+    EXPECT_EQ(old_output, "through old reference\n");
+    EXPECT_EQ(next_output, "");
+}
+
 // 空句柄是调用方违约：槽位必须始终指向一个对象，拒绝时不留任何改动。
 TEST(RegistryTest, ReplacingDefaultRejectsNullHandle) {
     auto guard = DefaultSlotGuard{};

@@ -245,7 +245,7 @@ public:
     }
     auto thread_id() const -> std::size_t { return fields_.thread_id; }
     // 构造点的 MDC 快照；空上下文返回默认构造。按值返回，理由同 location()。
-    auto mdc_context() const -> MdcSnapshot { return fields_.mdc; }
+    auto mdc_snapshot() const -> MdcSnapshot { return fields_.mdc; }
 
 private:
     Message(MessageFields fields, std::string_view formatted, TimestampClock* lazy_clock)
@@ -374,7 +374,7 @@ public:
         }
     }
 
-    auto view() const -> MdcSnapshot { return {views_.data(), views_.size()}; }
+    auto view() const -> MdcSnapshot { return MdcSnapshot{views_}; }
 
     auto swap(owned_mdc& other) noexcept -> void {
         fields_.swap(other.fields_);
@@ -447,7 +447,7 @@ public:
         std::memcpy(window.data(), text.data(), text.size());
         text_.commit(text.size());
 
-        mdc_.assign(message.mdc_context());
+        mdc_.assign(message.mdc_snapshot());
 
         // 两个副本都置为「已就位」，view() 才会按本对象持有的字符串重建来源；
         // 空字符串同样如此，否则会退回借用原消息的视图。

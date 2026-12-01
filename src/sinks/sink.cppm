@@ -111,7 +111,7 @@ public:
         // 空 formatter 会让 write / pattern 空解引用；与 set_formatter 一样在入口拒绝。
         if (!formatter_) {
             ylog::detail::errors::fail_config<std::invalid_argument>(
-                "AnySink requires a non-null formatter");
+                "AnySink 需要一个非空的 formatter");
         }
     }
 
@@ -183,7 +183,7 @@ public:
     auto set_formatter(std::unique_ptr<Formatter> formatter) -> void {
         if (!formatter) {
             ylog::detail::errors::fail_config<std::invalid_argument>(
-                "set_formatter requires a formatter");
+                "set_formatter 需要一个非空的 formatter");
         }
         std::lock_guard lock(mutex_);
         formatter_ = std::move(formatter);
@@ -350,21 +350,19 @@ public:
 
 private:
     // 下标入口：越界是调用方违约，与其它配置错误一样在入口报告。
-    auto at(std::size_t index) -> AnySink& {
-        if (index >= sinks_.size()) {
+    // const / 非 const 共用同一份越界判断，避免两条分支各自漂移。
+    template <typename Self>
+    static auto at_impl(Self& self, std::size_t index) -> decltype(auto) {
+        if (index >= self.sinks_.size()) {
             ylog::detail::errors::fail_config<std::invalid_argument>(
-                std::format("sink 下标越界: {}（共 {} 个）", index, sinks_.size()));
+                std::format("sink 下标越界: {}（共 {} 个）", index, self.sinks_.size()));
         }
-        return sinks_[index];
+        return self.sinks_[index];
     }
 
-    auto at(std::size_t index) const -> const AnySink& {
-        if (index >= sinks_.size()) {
-            ylog::detail::errors::fail_config<std::invalid_argument>(
-                std::format("sink 下标越界: {}（共 {} 个）", index, sinks_.size()));
-        }
-        return sinks_[index];
-    }
+    auto at(std::size_t index) -> AnySink& { return at_impl(*this, index); }
+
+    auto at(std::size_t index) const -> const AnySink& { return at_impl(*this, index); }
 
     std::vector<AnySink> sinks_;
     std::vector<ylog::detail::errors::failure_latch>
