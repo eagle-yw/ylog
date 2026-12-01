@@ -81,6 +81,21 @@ auto check_module_list(const std::vector<std::string>& listed,
 // `src/` 之外的调用方只许 `import ylog`，不得直接 import 具体分区。
 auto find_external_partition_imports(std::string_view text) -> std::vector<std::string>;
 
+// 注释里用反引号写出的分区名，例如 `` `ylog:clock.now` ``。
+// 只认反引号包裹的完整名：散文里不带反引号的提及不检查，`ylog::detail::foo` 这种
+// 命名空间限定名也不算——它们不指向分区。
+struct mention {
+    std::size_t line{};
+    std::string name;
+};
+
+auto find_partition_mentions(std::string_view text) -> std::vector<mention>;
+
+// 提及必须指向存在的分区：注释写着「定义在 `:foo`」而 foo 已被改名或删掉时，这里会红。
+// 这是 import 图管不到的那一半——它管边，这条管叙述。
+auto check_mentions(const std::vector<mention>& mentions, const graph& actual)
+    -> std::vector<diagnostic>;
+
 }  // namespace module_graph
 
 namespace module_graph {
@@ -604,6 +619,51 @@ auto find_external_partition_imports(std::string_view text) -> std::vector<std::
         }
     }
     return found;
+}
+
+auto find_partition_mentions(std::string_view text) -> std::vector<mention> {
+    auto found = std::vector<mention>{};
+    auto line_number = std::size_t{0};
+
+    while (!text.empty()) {
+        ++line_number;
+        const auto break_at = text.find('\n');
+        auto line = text.substr(0, break_at);
+        text = break_at == std::string_view::npos ? std::string_view{} : text.substr(break_at + 1);
+
+        // 逐对吃掉反引号：markdown 的 `` `x` `` 会先配出一对空串，随后那对正好落在真名字上。
+        // 落单的反引号到此为止——它后面不再有边界，剩下的全是散文。
+        while (true) {
+            const auto open = line.find('`');
+            if (open == std::string_view::npos) {
+                break;
+            }
+            const auto close = line.find('`', open + 1);
+            if (close == std::string_view::npos) {
+                break;
+            }
+            const auto inner = trim(line.substr(open + 1, close - open - 1));
+            // 只要分区：`ylog` 是主接口单元本身，`ylog::detail::foo` 连名字都过不了校验。
+            if (is_valid_name(inner) && inner.find(':') != std::string_view::npos) {
+                found.push_back({line_number, std::string{inner}});
+            }
+            line = line.substr(close + 1);
+        }
+    }
+    return found;
+}
+
+auto check_mentions(const std::vector<mention>& mentions, const graph& actual)
+    -> std::vector<diagnostic> {
+    auto problems = std::vector<diagnostic>{};
+    for (const auto& entry : mentions) {
+        if (!contains(actual.partitions, entry.name)) {
+            problems.push_back(
+                {entry.line,
+                 "注释提到的分区不存在：`" + entry.name + "`（分区改名或删除后没改注释）"});
+        }
+    }
+    return problems;
 }
 
 }  // namespace module_graph

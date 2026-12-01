@@ -179,6 +179,7 @@ auto main(int argc, char** argv) -> int {
     std::cout << "== 模块单元 ==\n";
     auto units = std::vector<module_graph::unit>{};
     auto present = std::vector<std::string>{};
+    auto sources = std::vector<std::pair<std::string, std::string>>{};
     for (const auto& relative : collect_sources(root)) {
         const auto text = read_text(root / "src" / relative);
         if (!text) {
@@ -186,6 +187,7 @@ auto main(int argc, char** argv) -> int {
             ++problems;
             continue;
         }
+        sources.emplace_back(relative, *text);
         auto parsed = module_graph::parse_unit(*text);
         if (!parsed) {
             for (const auto& problem : parsed.error()) {
@@ -245,6 +247,19 @@ auto main(int argc, char** argv) -> int {
         for (const auto& name : module_graph::find_external_partition_imports(text)) {
             std::cout << "  · " << path << " 直接 import 了 `" << name
                       << "`，src/ 之外只能 `import ylog`\n";
+            ++problems;
+        }
+    }
+
+    std::cout << "== 注释提及 ==\n";
+    for (const auto& [relative, text] : sources) {
+        const auto mentions = module_graph::find_partition_mentions(text);
+        for (const auto& problem : module_graph::check_mentions(mentions, actual)) {
+            std::cout << "  · src/" << relative;
+            if (problem.line != 0) {
+                std::cout << ':' << problem.line;
+            }
+            std::cout << ": " << problem.text << '\n';
             ++problems;
         }
     }

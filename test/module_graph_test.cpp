@@ -351,6 +351,36 @@ TEST(ModuleGraphCheckTest, RejectsGraphWithoutFacade) {
     EXPECT_TRUE(find_problem(problems, "缺少主接口单元"));
 }
 
+TEST(ModuleGraphMentionTest, FindsOnlyBacktickedPartitionNames) {
+    constexpr auto text = std::string_view{
+        "// 定义在 `ylog:clock.now`，散文里裸写的 ylog:clock.now 不算\n"
+        "// 命名空间 `ylog::detail::foo` 不是分区\n"
+        "// 主接口 `ylog` 不是分区\n"
+        "// `` `ylog:flush` `` 双反引号也认得出\n"};
+
+    const auto found = module_graph::find_partition_mentions(text);
+
+    ASSERT_EQ(found.size(), 2U);
+    EXPECT_EQ(found[0].line, 1U);
+    EXPECT_EQ(found[0].name, "ylog:clock.now");
+    EXPECT_EQ(found[1].line, 4U);
+    EXPECT_EQ(found[1].name, "ylog:flush");
+}
+
+TEST(ModuleGraphMentionTest, FlagsMentionsOfRenamedOrDeletedPartitions) {
+    const auto graph = module_graph::build_graph(sample_units());
+    const auto mentions = std::vector<module_graph::mention>{
+        {3, "ylog:staging"},
+        {7, "ylog:ghost"},
+    };
+
+    const auto problems = module_graph::check_mentions(mentions, graph);
+
+    ASSERT_EQ(problems.size(), 1U);
+    EXPECT_EQ(problems.front().line, 7U);
+    EXPECT_NE(problems.front().text.find("ylog:ghost"), std::string::npos);
+}
+
 TEST(ModuleGraphCheckTest, DoesNotDemandWhyForDetailOrFacadeEdges) {
     const auto problems = check_problems(
         "ylog -> ylog:logger\n"
