@@ -62,6 +62,28 @@ auto oracle_output(std::string_view pattern,
     return std::string(buffer.data(), buffer.size());
 }
 
+auto ylog_utc_output(std::string_view pattern,
+                     std::chrono::system_clock::time_point time,
+                     bool with_source) -> std::string {
+    auto formatter = ylog::PatternFormatter(pattern);
+    formatter.set_time_mode(ylog::TimeMode::Utc);
+    auto message = ylog_message(time, with_source);
+    std::string dest;
+    formatter.format(message, dest);
+    return dest;
+}
+
+auto oracle_utc_output(std::string_view pattern,
+                       std::chrono::system_clock::time_point time,
+                       bool with_source) -> std::string {
+    auto formatter =
+        spdlog::pattern_formatter(std::string(pattern), spdlog::pattern_time_type::utc);
+    auto message = oracle_message(time, with_source);
+    spdlog::memory_buf_t buffer;
+    formatter.format(message, buffer);
+    return std::string(buffer.data(), buffer.size());
+}
+
 auto expect_same(std::string_view pattern,
                  std::chrono::system_clock::time_point time,
                  bool with_source = true) -> void {
@@ -71,6 +93,18 @@ auto expect_same(std::string_view pattern,
 
 auto expect_same(std::string_view pattern, bool with_source = true) -> void {
     expect_same(pattern, fixed_time(), with_source);
+}
+
+auto expect_same_utc(std::string_view pattern,
+                     std::chrono::system_clock::time_point time,
+                     bool with_source = true) -> void {
+    EXPECT_EQ(ylog_utc_output(pattern, time, with_source),
+              oracle_utc_output(pattern, time, with_source))
+        << "pattern: " << std::string(pattern) << "（UTC 模式）";
+}
+
+auto expect_same_utc(std::string_view pattern, bool with_source = true) -> void {
+    expect_same_utc(pattern, fixed_time(), with_source);
 }
 
 // 找一个日号小于 10 的时间点，用于验证 %c 的固定字段宽度（24）与日不补零。
@@ -314,4 +348,34 @@ TEST(PatternOracleTest, CombinedPatterns) {
     expect_same("%L %t %P %s:%# %! %v");
     expect_same("%a %b %d %T %Y %z [%L] %v");
     expect_same("%e|%f|%F|%E");
+}
+
+// UTC 取时口径：与 spdlog 的 pattern_time_type::utc 逐字节一致。oracle 与被测实现
+// 用同一个 timestamp，因此无论本机时区是什么，比较都是有效的。
+TEST(PatternOracleTest, UtcModeMatchesSpdlog) {
+    // %y 是 Ylog 独有的两位年 flag（spdlog 里是字面量），因此不在对照集合里。
+    for (auto flag : {"%a", "%A", "%b", "%h", "%B", "%c", "%C", "%Y", "%D", "%x", "%m",
+                      "%d", "%H", "%I", "%M", "%S", "%p", "%r", "%R", "%T", "%X", "%z"}) {
+        expect_same_utc(flag);
+    }
+    expect_same_utc("%Y-%m-%dT%H:%M:%S%z");
+    expect_same_utc("%a %b %d %T %Y %z");
+    expect_same_utc("%H:%M:%S.%e");
+    expect_same_utc("%e|%f|%F|%E");
+
+    // %z 在 UTC 模式下是固定零点偏移，格式与本地偏移同形（带冒号，与 spdlog 一致）。
+    EXPECT_EQ(ylog_utc_output("%z", fixed_time(), true), "+00:00\n");
+
+    // 本机时区不是 UTC 时，两种口径必须真的不同：否则上面的一致性只是空转。
+    if (ylog_output("%z", fixed_time(), true) != "+00:00\n") {
+        EXPECT_NE(ylog_utc_output("%Y-%m-%d %H:%M:%S", fixed_time(), true),
+                  ylog_output("%Y-%m-%d %H:%M:%S", fixed_time(), true));
+    }
+
+    // %+ 与 spdlog 的差异只在 level 名大小写：日期段必须与 spdlog 的 UTC 口径一致。
+    auto date = oracle_utc_output("[%Y-%m-%d %H:%M:%S.%e]", fixed_time(), true);
+    date.pop_back();  // 去掉 eol
+    auto expected = std::format("{} [{}] [{}] [unit_oracle.cpp:{}] {}\n", date, logger_name,
+                                ylog::level_name(ylog::Level::Info), source_line, payload);
+    EXPECT_EQ(ylog_utc_output("%+", fixed_time(), true), expected);
 }

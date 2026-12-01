@@ -3,6 +3,8 @@
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
+#include <cstdlib>
+#include <ctime>
 #endif
 
 import std;
@@ -327,3 +329,78 @@ TEST(DailyFileSinkTest, ReportsRetentionFailureToHandler) {
     EXPECT_TRUE(std::filesystem::exists(old_file / "busy"));
     std::filesystem::remove_all(directory);
 }
+
+#if !defined(_WIN32)
+
+namespace {
+
+// 把进程时区钉成固定偏移：POSIX TZ 串（"STD-8" 即 UTC+8）不依赖 tzdata，
+// 因此「本地日期」与「UTC 日期」在任何机器上都真的可能不同。
+class scoped_time_zone {
+public:
+    explicit scoped_time_zone(const char* zone) {
+        if (auto* previous = std::getenv("TZ")) {
+            previous_ = previous;
+        }
+        ::setenv("TZ", zone, 1);
+        ::tzset();
+    }
+
+    scoped_time_zone(const scoped_time_zone&) = delete;
+    auto operator=(const scoped_time_zone&) -> scoped_time_zone& = delete;
+
+    ~scoped_time_zone() {
+        if (previous_) {
+            ::setenv("TZ", previous_->c_str(), 1);
+        } else {
+            ::unsetenv("TZ");
+        }
+        ::tzset();
+    }
+
+private:
+    std::optional<std::string> previous_;
+};
+
+// 固定时刻的用户时钟：让 formatter 与 sink 看到同一个 timestamp。
+class fixed_clock_source final : public ylog::UserClockSource {
+public:
+    std::uint64_t nanoseconds{0};
+    auto now() -> std::uint64_t override { return nanoseconds; }
+};
+
+}  // namespace
+
+// 按日 sink 的日界口径：文件按本地零点切日，与 Formatter 的取时口径无关。
+TEST(DailyFileSinkTest, KeepsLocalDateBoundaryWhenFormatterRendersUtc) {
+    auto zone = scoped_time_zone{"STD-8"};
+
+    auto directory = temp_test_path("daily-utc-mode");
+    std::filesystem::create_directories(directory);
+    // 本地 2026-11-19 01:00 = UTC 2026-11-18 17:00：日期不同，口径混用一定会露出来。
+    auto now = std::make_shared<std::chrono::system_clock::time_point>(
+        local_time_point(2026, 11, 19, 1, 0, 0));
+    auto clock = fixed_clock_source{};
+    clock.nanoseconds = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now->time_since_epoch()).count());
+
+    auto config = ylog::DailyFileConfig{};
+    config.filename = (directory / "app.log").string();
+    config.clock = [now] { return *now; };
+
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "daily-utc",
+        .level = ylog::Level::Info,
+        .clock = ylog::ClockSpec(ylog::ClockSourceType::User, &clock),
+        .sinks = ylog::make_sinks(ylog::AnySink{ylog::DailyFileSink(config), "%Y-%m-%d"}),
+    });
+    logger.set_time_mode(ylog::TimeMode::Utc);
+    logger.info({}, "line");
+    logger.flush();
+
+    // 文件名取本地日期，行内容取 UTC 日期：两个口径各自成立，不互相污染。
+    EXPECT_EQ(read_all(directory / "app_2026-11-19.log"), "2026-11-18\n");
+    std::filesystem::remove_all(directory);
+}
+
+#endif  // !defined(_WIN32)

@@ -58,6 +58,9 @@ _Avoid_: 颜色位置、高亮区间
 **FieldFormat**：由聚合类型字段生成的格式串，供 Formatter 展开 Message。
 _Avoid_: 字段模板、format_info
 
+**TimeMode**：pattern 渲染日期时间 flag 的取时口径，`Local`（默认，`localtime`）与 `Utc`（`gmtime`）二选一。它只解释同一个时间戳，经 `Formatter::set_time_mode` 生效；公开配置面是 `set_time_mode`（扇出到每个 sink）、`set_sink_time_mode(i, …)` / `sink_time_mode(i)`（逐 sink），以及 `set_formatter` 的 clone（口径随复制传下去）。UTC 下 `%z` 固定输出 `+00:00`（与 spdlog 一致）。它不改变按日 sink 的日界——那里仍按本地零点切日。
+_Avoid_: 时区设置、pattern_time_type、UTC 开关
+
 **PatternFlag**：调用方注册的单个 pattern flag 处理器，实现 `PatternFlag` concept，把 Message 与共享的 `std::tm` 写入输出文本。
 _Avoid_: 自定义 flag、flag handler、add_flag
 
@@ -91,7 +94,7 @@ _Avoid_: 入队（只描述成功的那一支）、enqueue
 **Staging**：消息生产的共享前导，`ylog:staging` 定义生产端协议 `StagingSource`（`attach`）与两个消费面：`BorrowedStaging`（+ `view / reclaim`，同步路径）与 `OwnedStaging`（+ `owned`，异步路径，入队时与队列槽位互换缓冲）；`produce` 只要求 `WindowedStaging`（`window / grow / commit`）。两个 adapter 分别是借用线程局部 payload 与拥有线程局部 `OwnedMessage`，窗口协议本身由 `detail::owned_text` 实现一次。同一线程重入 `log()`（例如 formatter 或 `err_handler` 里再记一条）会覆盖同一块缓冲，因此不受支持；该契约只在 staging 模块陈述。`produce` 对超过初始窗口的消息会重跑一次 formatter，这条语义同时写在 `Logger::log` / `AsyncLogger::log` 的公开注释里。
 _Avoid_: 临时字符串、临时缓冲、scratch buffer
 
-**秒内稳定段**：pattern 编译时把连续的、输出只由 `std::tm` 决定的内置时间 flag 与字面量折叠成一个 `second_segment_formatter`；整秒渲染一次，同一秒内后续消息只追加缓存视图。`%e/%f/%F`（秒以下）、`%u/%i/%o/%O`（跨消息）、`%E`（不置位 `need_localtime`）、自定义 flag 与 `%^/%$` 不参与，并会打断连续段。`%+` 是单个 formatter，不经过该路径。
+**秒内稳定段**：pattern 编译时把连续的、输出只由 `std::tm` 决定的内置时间 flag 与字面量折叠成一个 `second_segment_formatter`；整秒渲染一次，同一秒内后续消息只追加缓存视图。缓存键是「整秒 + `TimeMode`」，因此切口径后同一秒也会重新渲染。`%e/%f/%F`（秒以下）、`%u/%i/%o/%O`（跨消息）、`%E`（不置位 `need_time`）、自定义 flag 与 `%^/%$` 不参与，并会打断连续段。`%+` 是单个 formatter，不经过该路径。
 _Avoid_: 时间前缀缓存（会把 `%e` 误包含进去）、前缀快照
 
 **Timestamp**：一次时间戳捕获。`tsc != 0` 时是待换算的原始硬件周期计数，`tsc == 0` 时 `value` 已是墙钟。两种形态让 TSC 与直接取时的时钟共用同一个传递类型。

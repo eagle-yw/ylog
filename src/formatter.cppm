@@ -24,6 +24,13 @@ export struct ColorRange {
     std::size_t end{0};
 };
 
+// 日期时间 flag 的取时口径：`Local` 走 localtime，`Utc` 走 gmtime。
+// 它只决定 pattern 怎么解释同一个时间戳；按日 sink 的日界仍按本地零点。
+export enum class TimeMode {
+    Local,
+    Utc,
+};
+
 // 自定义 pattern flag 的公开契约：可复制、非常量 format、固定三参数。
 export template <typename T>
 concept PatternFlag =
@@ -105,15 +112,25 @@ inline auto append_zero_padded(std::string& dest, std::int64_t value, int width)
     }
 }
 
+// 时间字段缓存的键：整秒 + 取时口径。
+// 同一秒内 `%H` 这类字段取值不变，但换成 UTC 口径后同一个整秒的取值不同，
+// 因此缓存必须按「秒 + 口径」判定，而不是只按秒——否则切口径会吐出口径混用的文本。
+struct time_key {
+    std::int64_t second{std::numeric_limits<std::int64_t>::min()};
+    TimeMode mode{TimeMode::Local};
+
+    auto operator==(const time_key&) const -> bool = default;
+};
+
 // 「同一秒内不变」的定宽数字字段缓存：整段渲染一次，之后每条消息只 append。
 // 与 int_time_formatter / clock_hms_formatter 共用一个实现，避免三件套散落。
 class second_field_cache {
 public:
     // Fill 签名：size_t(char* out)，把内容写进缓冲并返回长度。
     template <typename Fill>
-    auto get(std::int64_t second, Fill&& fill) const -> std::string_view {
-        if (second_ != second) {
-            second_ = second;
+    auto get(const time_key& key, Fill&& fill) const -> std::string_view {
+        if (key_ != key) {
+            key_ = key;
             size_ = fill(data_);
         }
         return {data_, size_};
@@ -123,7 +140,7 @@ private:
     static constexpr std::size_t buffer_size{24};
     // int64 的最长十进制表示是 20 位（含符号），留出补零余量。
     static_assert(buffer_size >= 21, "second_field_cache 缓冲放不下 int64");
-    mutable std::int64_t second_{std::numeric_limits<std::int64_t>::min()};
+    mutable time_key key_{};
     mutable std::size_t size_{0};
     mutable char data_[buffer_size]{};
 };
@@ -156,7 +173,7 @@ struct padding_info {
     bool enabled{false};
 };
 
-// 一次 format 调用期间的可变状态：本次的本地时间与被标出的颜色区间。
+// 一次 format 调用期间的可变状态：本次的时间、被标出的颜色区间与本条消息的取时口径。
 // 它随调用产生，不属于编译结果——编译只产出操作列表与时间依赖。
 //
 // 时间戳本身不放这里：要它的字段（%e/%f/%F/%E/%u/%+）直接调 message.timestamp()，
@@ -164,8 +181,9 @@ struct padding_info {
 // 因为多个字段而重复换算。
 struct render_context {
     std::tm time{};
-    // 消息时间戳的整秒数。时间字段格式化器据此缓存「同一秒内不变」的渲染结果。
-    std::int64_t second{0};
+    // 时间字段格式化器的缓存键：消息时间戳的整秒数与取时口径。
+    // 口径只此一份：%z 也从这里读，不另存一份可能与之漂移的副本。
+    time_key key{};
     ColorRange color{};
 };
 
@@ -385,8 +403,8 @@ public:
 private:
     auto format_value(const Message&, render_context& ctx, std::string& dest) const
         -> void override {
-        // 同一秒内字段不变：整段缓存的数字串，避免每条消息重复取模/补零。
-        dest.append(cache_.get(ctx.second, [this, &ctx](char* out) {
+        // 同一秒、同一取时口径内字段不变：整段缓存的数字串，避免每条消息重复取模/补零。
+        dest.append(cache_.get(ctx.key, [this, &ctx](char* out) {
             return render_zero_padded(out, getter_(ctx.time), zero_width_);
         }));
     }
@@ -495,8 +513,8 @@ public:
 private:
     auto format_value(const Message&, render_context& ctx, std::string& dest) const
         -> void override {
-        // HH:MM:SS 在同一秒内不变，整段缓存。
-        dest.append(cache_.get(ctx.second, [&ctx](char* out) {
+        // HH:MM:SS 在同一秒、同一取时口径内不变，整段缓存。
+        dest.append(cache_.get(ctx.key, [&ctx](char* out) {
             auto* cursor = out;
             cursor += render_zero_padded(cursor, ctx.time.tm_hour, 2);
             *cursor++ = ':';
@@ -509,7 +527,8 @@ private:
     mutable second_field_cache cache_;
 };
 
-// `%z`：±HH:MM 的 UTC 偏移。
+// `%z`：±HH:MM 的 UTC 偏移。UTC 口径下是固定的 `+00:00`（与 spdlog 一致），
+// 不再从 tm 反推偏移——换口径后的 tm 已不是本地时间。
 class timezone_formatter final : public flag_formatter {
 public:
     explicit timezone_formatter(padding_info info) : flag_formatter(info, 6) {}
@@ -517,6 +536,10 @@ public:
 private:
     auto format_value(const Message&, render_context& ctx, std::string& dest) const
         -> void override {
+        if (ctx.key.mode == TimeMode::Utc) {
+            dest.append("+00:00");
+            return;
+        }
         auto total_minutes = ylog::detail::platform::utc_offset_minutes(ctx.time);
         auto negative = total_minutes < 0;
         if (negative) {
@@ -730,7 +753,7 @@ private:
 };
 
 // 连续「秒内稳定」段的合并缓存：把若干个只依赖 std::tm 的字段（及其间字面量）
-// 合成一个操作，同一秒只渲染一次，之后每条消息只 append 一段。
+// 合成一个操作，同一个「整秒 + 取时口径」只渲染一次，之后每条消息只 append 一段。
 // %e/%f/%F（秒以下）与 %u/%i/%o/%O（跨消息）不参与合并，颜色标记也会打断合并，
 // 因此不会把每秒都会变化的内容错误地固化。
 class second_segment_formatter final : public flag_formatter {
@@ -741,8 +764,8 @@ public:
 private:
     auto format_value(const Message& message, render_context& ctx, std::string& dest) const
         -> void override {
-        if (ctx.second != second_) {
-            second_ = ctx.second;
+        if (ctx.key != key_) {
+            key_ = ctx.key;
             buffer_.clear();
             for (const auto& op : ops_) {
                 op->format(message, ctx, buffer_);
@@ -752,7 +775,7 @@ private:
     }
 
     std::vector<std::unique_ptr<flag_formatter>> ops_;
-    mutable std::int64_t second_{std::numeric_limits<std::int64_t>::min()};
+    mutable time_key key_{};
     mutable std::string buffer_;
 };
 
@@ -863,12 +886,12 @@ inline auto parse_padding(std::string_view pattern, std::size_t& index) -> paddi
     return padding_info{width, align, truncate, true};
 }
 
-// 单个 flag 的编译产物：操作对象，以及该 flag 是否依赖本地时间。
+// 单个 flag 的编译产物：操作对象，以及该 flag 是否需要换算后的时间（本地或 UTC）。
 // 「是否取时」不再是编译期的附加表：只有真正读 message.timestamp() 的 formatter
 // 才会触发时钟读取，这条事实由实现本身表达，不需要与 make_flag 手工同步。
 struct compiled_flag {
     std::unique_ptr<flag_formatter> formatter;
-    bool needs_localtime{false};
+    bool needs_time{false};
 };
 
 // 将单个 flag 编译为操作对象。时间依赖与操作对象一起返回，
@@ -1023,8 +1046,8 @@ private:
 };
 
 // 该内置 flag 的输出是否只由 std::tm 决定（同一秒内不变）。
-// 只列会置位 need_localtime 的 tm 字段；%E 虽然也按秒取值，但它不触发
-// need_localtime，合并后拿不到 ctx.second，故排除；%& 的内容逐条消息不同，同样排除。
+// 只列会置位 need_time 的 tm 字段；%E 虽然也按秒取值，但它不触发
+// need_time，合并后拿不到 ctx.key，故排除；%& 的内容逐条消息不同，同样排除。
 inline auto is_second_stable_flag(char flag) -> bool {
     switch (flag) {
         case 'a':
@@ -1061,18 +1084,18 @@ inline auto is_second_stable_flag(char flag) -> bool {
 // 因此不存在「模式与它的派生属性分属两个 owner」。
 struct compiled_pattern {
     std::vector<std::unique_ptr<flag_formatter>> formatters;
-    bool need_localtime{false};
+    bool need_time{false};
 };
 
 // 从「pattern + 注册表」一次性产出编译结果：换 pattern、注册 flag 与 clone 都只替换它。
-// 时间依赖规则不变：注册表非空即需要 localtime（自定义 handler 总收 std::tm），
+// 时间依赖规则不变：注册表非空即需要换算后的时间（自定义 handler 总收 std::tm），
 // 任一内置时间 flag 也置位。
 inline auto compile_pattern(
     std::string_view pattern,
     const std::unordered_map<char, std::unique_ptr<custom_flag_holder>>& custom_flags)
     -> compiled_pattern {
     auto result = compiled_pattern{};
-    result.need_localtime = !custom_flags.empty();
+    result.need_time = !custom_flags.empty();
 
     // 先产出「操作 + 是否秒内稳定」，最后再折叠连续的稳定段。
     auto ops = std::vector<std::pair<std::unique_ptr<flag_formatter>, bool>>{};
@@ -1103,7 +1126,7 @@ inline auto compile_pattern(
             continue;
         }
         auto compiled = make_flag(flag, info);
-        result.need_localtime = result.need_localtime || compiled.needs_localtime;
+        result.need_time = result.need_time || compiled.needs_time;
         ops.emplace_back(std::move(compiled.formatter), is_second_stable_flag(flag));
     }
     flush_literal();
@@ -1147,26 +1170,42 @@ public:
             "this Formatter does not support set_pattern; use PatternFormatter or inject a "
             "replacement");
     }
+    // 日期时间 flag 的取时口径。默认拒绝：不认识时间概念的自定义 formatter 静默接受
+    // 配置，只会让调用方以为配置生效了。
+    virtual auto set_time_mode(TimeMode) -> void {
+        ylog::detail::errors::fail_config(
+            "this Formatter does not support set_time_mode; use PatternFormatter or inject a "
+            "replacement");
+    }
+    // 当前口径。不渲染时间的 formatter 报默认值，查询因此对任何 Formatter 都成立。
+    virtual auto time_mode() const -> TimeMode { return TimeMode::Local; }
     virtual auto clone() const -> std::unique_ptr<Formatter> = 0;
     virtual auto pattern() const -> std::string_view = 0;
 };
 
 // 可编译的 pattern formatter。
-// pattern 编译成一份「操作列表 + 时间依赖」；时间缓存与颜色区间属于调用期状态。
+// pattern 编译成一份「操作列表 + 时间依赖」；时间缓存（键为「整秒 + 取时口径」）、
+// 取时口径与颜色区间属于调用期状态。
 export class PatternFormatter final : public Formatter {
 public:
     explicit PatternFormatter(std::string_view pattern = default_pattern) { set_pattern(pattern); }
 
     auto clone() const -> std::unique_ptr<Formatter> override {
-        // 先复制注册表，再用「pattern + 已复制的注册表」构造：只编译一次。
+        // 先复制注册表，再用「pattern + 已复制的注册表 + 口径」构造：只编译一次。
         auto flags = std::unordered_map<char, std::unique_ptr<detail::custom_flag_holder>>{};
         for (const auto& [flag, holder] : custom_flags_) {
             flags.emplace(flag, holder->clone());
         }
-        return std::unique_ptr<Formatter>(new PatternFormatter(pattern_, std::move(flags)));
+        return std::unique_ptr<Formatter>(
+            new PatternFormatter(pattern_, std::move(flags), time_mode_));
     }
 
     auto pattern() const -> std::string_view override { return pattern_; }
+
+    // 口径只影响调用期的取时，与编译结果无关：切换不重编译，自定义 flag 处理器与
+    // `%o` 这类跨消息状态都保留。秒级缓存的键带着口径，切换后同一秒也会重新换算。
+    auto set_time_mode(TimeMode mode) -> void override { time_mode_ = mode; }
+    auto time_mode() const -> TimeMode override { return time_mode_; }
 
     template <PatternFlag T>
     auto add_flag(char flag, T handler) -> void {
@@ -1201,18 +1240,22 @@ public:
         // 时间戳只在 pattern 真的需要时才换算：TSC 时钟的首次换算会触发一次 2ms
         // 校准，纯文本 pattern（如 "%v"）不该为它付钱。需要秒以下精度的字段自己
         // 调 message.timestamp()，那一次的换算结果由 Message 缓存。
-        if (compiled_.need_localtime) {
+        if (compiled_.need_time) {
             auto timestamp = message.timestamp();
             auto secs =
                 std::chrono::duration_cast<std::chrono::seconds>(timestamp.time_since_epoch());
-            if (!last_log_secs_ || secs != *last_log_secs_) {
-                cached_tm_ = ylog::detail::platform::localtime(
-                    std::chrono::system_clock::to_time_t(timestamp));
-                last_log_secs_ = secs;
+            // 缓存键带口径：切口径后同一秒必须重新换算，不能沿用旧口径的 tm。
+            auto key = detail::time_key{.second = secs.count(), .mode = time_mode_};
+            if (!last_log_time_key_ || *last_log_time_key_ != key) {
+                auto clock_time = std::chrono::system_clock::to_time_t(timestamp);
+                cached_tm_ = time_mode_ == TimeMode::Utc
+                                 ? ylog::detail::platform::gmtime(clock_time)
+                                 : ylog::detail::platform::localtime(clock_time);
+                last_log_time_key_ = key;
             }
             ctx.time = cached_tm_;
-            // 时间字段格式化器按这个整秒数判断缓存是否仍然有效。
-            ctx.second = secs.count();
+            // 时间字段格式化器按这个键判断缓存是否仍然有效。
+            ctx.key = key;
         }
         for (const auto& formatter : compiled_.formatters) {
             formatter->format(message, ctx, dest);
@@ -1224,10 +1267,12 @@ public:
 private:
     // clone 专用：注册表已复制好，构造时完成唯一一次编译。
     PatternFormatter(std::string_view pattern,
-                     std::unordered_map<char, std::unique_ptr<detail::custom_flag_holder>> flags)
+                     std::unordered_map<char, std::unique_ptr<detail::custom_flag_holder>> flags,
+                     TimeMode mode)
         : pattern_(pattern),
           compiled_(detail::compile_pattern(pattern, flags)),
-          custom_flags_(std::move(flags)) {}
+          custom_flags_(std::move(flags)),
+          time_mode_(mode) {}
 
     // 唯一的重编译入口：整体替换编译结果，不触碰颜色区间与时间缓存。
     auto recompile_() -> void { compiled_ = detail::compile_pattern(pattern_, custom_flags_); }
@@ -1236,9 +1281,10 @@ private:
     std::string eol_{"\n"};  // 当前不可配置；clone 不复制它是有意的
     detail::compiled_pattern compiled_;
     std::unordered_map<char, std::unique_ptr<detail::custom_flag_holder>> custom_flags_;
+    TimeMode time_mode_{TimeMode::Local};
 
-    // 调用期状态：按秒缓存的 localtime 结果，避免每条日志都调用 localtime。
-    std::optional<std::chrono::seconds> last_log_secs_;  // 空表示尚未计算
+    // 调用期状态：按「整秒 + 口径」缓存的换算结果，避免每条日志都调用 localtime/gmtime。
+    std::optional<detail::time_key> last_log_time_key_;  // 空表示尚未计算
     std::tm cached_tm_{};
 };
 

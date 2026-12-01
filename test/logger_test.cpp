@@ -23,12 +23,15 @@ TEST(LoggerTest, SharedBaseIsNameableThroughPublicImport) {
         logger.sink_count();
         logger.sink_pattern(0);
         logger.set_sink_pattern(0, "%v");
+        logger.sink_time_mode(0);
+        logger.set_sink_time_mode(0, ylog::TimeMode::Utc);
         logger.set_sink_level(0, ylog::Level::Info);
         logger.sink_level(0);
         logger.set_sink_formatter(0, std::unique_ptr<ylog::Formatter>{});
         logger.flush_on(ylog::Level::Error);
         logger.flush_level();
         logger.set_pattern("%v");
+        logger.set_time_mode(ylog::TimeMode::Utc);
         logger.set_formatter(std::unique_ptr<ylog::Formatter>{});
     });
 }
@@ -284,6 +287,110 @@ TEST(LoggerTest, SetPatternRejectsNonPatternFormatter) {
     EXPECT_THROW(logger.set_pattern("%v"), std::invalid_argument);
     logger.info({}, "msg");
     EXPECT_EQ(out, "plain\n");
+}
+
+namespace {
+
+// 固定时刻的用户时钟：%H 的断言不依赖真实时间，也不跨秒。
+class fixed_clock_source final : public ylog::UserClockSource {
+public:
+    std::uint64_t nanoseconds{0};
+    auto now() -> std::uint64_t override { return nanoseconds; }
+};
+
+// 同一时刻的本地 / UTC 小时，期望值直接取自标准库的 localtime / gmtime。
+auto hour_text(std::chrono::system_clock::time_point time, bool utc) -> std::string {
+    auto seconds = std::chrono::system_clock::to_time_t(time);
+    auto value = std::tm{};
+    auto* raw = utc ? std::gmtime(&seconds) : std::localtime(&seconds);
+    if (raw != nullptr) {
+        value = *raw;
+    }
+    return std::format("{:02d}\n", value.tm_hour);
+}
+
+}  // namespace
+
+TEST(LoggerTest, SetTimeModeFansOutToEverySinkAndStaysPerSink) {
+    auto time = std::chrono::system_clock::time_point{std::chrono::seconds{1'795'000'230}};
+    auto clock = fixed_clock_source{};
+    clock.nanoseconds = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count());
+
+    auto first = std::string{};
+    auto second = std::string{};
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "time-mode",
+        .clock = ylog::ClockSpec(ylog::ClockSourceType::User, &clock),
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&first}, "%H"},
+                                  ylog::AnySink{CaptureSink{&second}, "%H"}),
+    });
+    logger.set_level(ylog::Level::Info);
+
+    EXPECT_EQ(logger.sink_time_mode(0), ylog::TimeMode::Local);
+
+    // 扇出：一次配置两个 sink 都换口径。
+    logger.set_time_mode(ylog::TimeMode::Utc);
+    EXPECT_EQ(logger.sink_time_mode(0), ylog::TimeMode::Utc);
+    EXPECT_EQ(logger.sink_time_mode(1), ylog::TimeMode::Utc);
+
+    logger.info({}, "utc");
+    EXPECT_EQ(first, hour_text(time, true));
+    EXPECT_EQ(second, hour_text(time, true));
+
+    // 逐 sink 配置：改一个不影响另一个，且沿用同一个已缓存的时间戳。
+    logger.set_sink_time_mode(0, ylog::TimeMode::Local);
+    logger.info({}, "local");
+
+    EXPECT_EQ(first, hour_text(time, true) + hour_text(time, false));
+    EXPECT_EQ(second, hour_text(time, true) + hour_text(time, true));
+    EXPECT_EQ(logger.sink_time_mode(0), ylog::TimeMode::Local);
+    EXPECT_EQ(logger.sink_time_mode(1), ylog::TimeMode::Utc);
+}
+
+TEST(LoggerTest, SetFormatterKeepsTimeModeAcrossClones) {
+    auto out = std::string{};
+    auto time = std::chrono::system_clock::time_point{std::chrono::seconds{1'795'000'230}};
+    auto clock = fixed_clock_source{};
+    clock.nanoseconds = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count());
+
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "time-mode-clone",
+        .clock = ylog::ClockSpec(ylog::ClockSourceType::User, &clock),
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, "%H"}),
+    });
+    logger.set_level(ylog::Level::Info);
+
+    auto prototype = std::make_unique<ylog::PatternFormatter>("%H");
+    prototype->set_time_mode(ylog::TimeMode::Utc);
+    logger.set_formatter(std::move(prototype));
+
+    logger.info({}, "msg");
+    EXPECT_EQ(out, hour_text(time, true));
+    EXPECT_EQ(logger.sink_time_mode(0), ylog::TimeMode::Utc);
+}
+
+TEST(LoggerTest, SetTimeModeRejectsNonPatternFormatter) {
+    struct PlainFormatter final : ylog::Formatter {
+        auto format(const ylog::Message&, std::string& dest) -> ylog::ColorRange override {
+            dest.append("plain\n");
+            return {};
+        }
+        auto clone() const -> std::unique_ptr<ylog::Formatter> override {
+            return std::make_unique<PlainFormatter>();
+        }
+        auto pattern() const -> std::string_view override { return ""; }
+    };
+
+    auto out = std::string{};
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "plain-time-mode",
+        .sinks =
+            ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, std::make_unique<PlainFormatter>()}),
+    });
+
+    EXPECT_THROW(logger.set_time_mode(ylog::TimeMode::Utc), std::invalid_argument);
 }
 
 TEST(LoggerTest, FileSink) {

@@ -409,6 +409,80 @@ TEST(FormatterTest, SecondSegmentRefreshesAcrossSecondsAndBackwards) {
     }
 }
 
+namespace {
+
+// 期望值不由被测实现给出：直接调 std::localtime / std::gmtime 渲染同一时刻，
+// 断言因此不依赖本机时区。
+auto tm_text(std::chrono::system_clock::time_point time, bool utc) -> std::string {
+    auto seconds = std::chrono::system_clock::to_time_t(time);
+    auto value = std::tm{};
+    auto* raw = utc ? std::gmtime(&seconds) : std::localtime(&seconds);
+    if (raw != nullptr) {
+        value = *raw;
+    }
+    return std::format("{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}", value.tm_year + 1900,
+                       value.tm_mon + 1, value.tm_mday, value.tm_hour, value.tm_min, value.tm_sec);
+}
+
+}  // namespace
+
+// 同一秒内切口径：秒级缓存必须按「秒 + 取时口径」判定，否则会继续吐旧口径的文本。
+TEST(FormatterTest, TimeModeRewritesTheSameSecondInsteadOfServingTheCache) {
+    constexpr auto pattern = std::string_view{"%Y-%m-%d %H:%M:%S"};
+    auto formatter = ylog::PatternFormatter{pattern};
+    auto time = std::chrono::system_clock::time_point{std::chrono::seconds{1'795'000'230}} +
+                std::chrono::milliseconds{123};
+    auto message = ylog::Message(ylog::Level::Info, "n", {}, "msg", time);
+
+    auto out = std::string{};
+    formatter.format(message, out);
+    EXPECT_EQ(out, tm_text(time, false) + "\n");
+    EXPECT_EQ(formatter.time_mode(), ylog::TimeMode::Local);
+
+    out.clear();
+    formatter.set_time_mode(ylog::TimeMode::Utc);
+    formatter.format(message, out);
+    EXPECT_EQ(out, tm_text(time, true) + "\n");
+
+    out.clear();
+    formatter.set_time_mode(ylog::TimeMode::Local);
+    formatter.format(message, out);
+    EXPECT_EQ(out, tm_text(time, false) + "\n");
+}
+
+// clone 是 sink 之间独立演进的唯一来源：口径必须跟着复制过去。
+TEST(FormatterTest, ClonePreservesTimeMode) {
+    auto original = ylog::PatternFormatter{"%H"};
+    original.set_time_mode(ylog::TimeMode::Utc);
+
+    auto copied = original.clone();
+    EXPECT_EQ(copied->time_mode(), ylog::TimeMode::Utc);
+
+    auto time = std::chrono::system_clock::time_point{std::chrono::seconds{1'795'000'230}};
+    auto message = ylog::Message(ylog::Level::Info, "n", {}, "msg", time);
+    auto out = std::string{};
+    copied->format(message, out);
+    EXPECT_EQ(out, tm_text(time, true).substr(11, 2) + "\n");
+}
+
+// 自定义 formatter 自己决定怎么渲染时间：set_time_mode 是配置面，默认不静默忽略。
+TEST(FormatterTest, PlainFormatterRejectsTimeMode) {
+    struct PlainFormatter final : ylog::Formatter {
+        auto format(const ylog::Message&, std::string& dest) -> ylog::ColorRange override {
+            dest.append("plain\n");
+            return {};
+        }
+        auto clone() const -> std::unique_ptr<ylog::Formatter> override {
+            return std::make_unique<PlainFormatter>(*this);
+        }
+        auto pattern() const -> std::string_view override { return ""; }
+    };
+
+    auto formatter = PlainFormatter{};
+    EXPECT_THROW(formatter.set_time_mode(ylog::TimeMode::Utc), std::invalid_argument);
+    EXPECT_EQ(formatter.time_mode(), ylog::TimeMode::Local);
+}
+
 // 段只缓存秒内稳定部分：同一秒内的 %o、%e 与 payload 仍逐条更新。
 TEST(FormatterTest, SecondSegmentKeepsSubsecondAndPayloadPerMessage) {
     auto formatter = ylog::PatternFormatter{"%Y %o|%e|%v"};

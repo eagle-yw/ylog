@@ -48,6 +48,11 @@ public:
     // 仍然先守门。运行期可改，与写入并发安全（atomic + relaxed）。
     auto sink_level(std::size_t index) const -> Level { return sinks_.level(index); }
     auto set_sink_level(std::size_t index, Level level) -> void { sinks_.set_level(index, level); }
+    // 逐 sink 的取时口径：与 pattern 同一条链路，改一个 sink 不影响另一个。
+    auto sink_time_mode(std::size_t index) const -> TimeMode { return sinks_.time_mode(index); }
+    auto set_sink_time_mode(std::size_t index, TimeMode mode) -> void {
+        sinks_.set_time_mode(index, mode);
+    }
     auto set_sink_formatter(std::size_t index, std::unique_ptr<Formatter> formatter) -> void {
         if (!formatter) {
             ylog::detail::errors::fail_config<std::invalid_argument>(
@@ -72,6 +77,9 @@ public:
 
     // 为所有 sink 设置 pattern（扇出）。
     auto set_pattern(std::string_view pattern) -> void { sinks_.set_pattern(pattern); }
+
+    // 为所有 sink 设置日期时间取时口径（扇出）。default 是本地时间，与既有输出一致。
+    auto set_time_mode(TimeMode mode) -> void { sinks_.set_time_mode(mode); }
 
     // 给每个 sink 注入同一份 formatter 配置：逐 sink clone，之后各自独立演进。
     // 空入参先判：这是调用方违约，在唯一入口处拒绝。

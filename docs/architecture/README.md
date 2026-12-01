@@ -328,7 +328,7 @@ flowchart LR
 | `Registry::mutex_` | 名称表 | 不在持锁时 flush 或析构异步组件 |
 | `AsyncLogger::join_mutex_` | `join` 串行化 | 不跨到队列锁上，避免与 worker 互等 |
 | `RingBufferStore::mutex_` | 环形缓冲读写 | sink 家族中唯一的读侧锁 |
-| `detail::localtime_threadsafe` 的静态锁 | `std::localtime` 静态缓冲区 | formatter 与按日 sink 各自持有同类锁 |
+| `detail::platform` 的时间换算锁 | `std::localtime` / `std::gmtime` 的静态缓冲区 | formatter（两种取时口径）与按日 sink 共用同一把锁，锁因此只有一份 |
 
 **锁顺序约束**：`AnySink::mutex_` 在投递期间单独持有；`QueueBarrier::mutex_` 在
 投递、flush、上报之前释放；`Registry::mutex_` 不跨到异步组件的排空与 sink I/O。
@@ -337,7 +337,8 @@ flowchart LR
 
 1. **sink 集合结构不可变**：`SinkSet` 没有 append，也不交出可移动的 `AnySink` 视图；逐 sink
    只能经 `sink_count()` / `sink_pattern(i)` / `set_sink_pattern(i, …)` / `sink_level(i)` /
-   `set_sink_level(i, …)` / `set_sink_formatter(i, …)` 配置，pattern 查询返回快照。
+   `set_sink_level(i, …)` / `sink_time_mode(i)` / `set_sink_time_mode(i, …)` /
+   `set_sink_formatter(i, …)` 配置，pattern 与口径查询返回快照。
 2. **`Message` 只在投递期间有效**：同步路径活到 `SinkSet::write` 返回，异步路径活到
    `OwnedMessage` 析构。没有 API 返回或保存 `Message`。
 3. **异步文本缓冲互换**：staging、槽位与批次条目用 `owned_text::swap` 传递缓冲与有效

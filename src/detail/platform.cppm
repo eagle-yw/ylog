@@ -52,17 +52,36 @@ auto process_id() -> std::uint32_t {
 #endif
 }
 
-// 本地时间转换（秒 → std::tm）。std::localtime 返回静态缓冲区，标准不保证线程安全。
-// 时间格式化（formatter）与按日 sink 都要用它，锁因此必须只有一份——两处各自
-// 持一把锁等于没有互斥，仍会并发读写同一个静态结果。
-auto localtime(std::time_t seconds) -> std::tm {
+// 时间转换（秒 → std::tm）。std::localtime / std::gmtime 都返回同一块静态缓冲区，
+// 标准不保证线程安全。时间格式化（formatter）、按日 sink 与 UTC 口径都要用它，
+// 锁因此必须只有一份——各处各自持一把锁等于没有互斥，仍会并发读写同一个结果。
+namespace {
+
+auto time_conversion_mutex() -> std::mutex& {
     static std::mutex mutex;
-    auto lock = std::lock_guard(mutex);
+    return mutex;
+}
+
+template <typename Convert>
+auto convert_time(std::time_t seconds, Convert convert) -> std::tm {
+    auto lock = std::lock_guard(time_conversion_mutex());
     auto result = std::tm{};
-    if (auto* value = std::localtime(&seconds); value != nullptr) {
+    if (auto* value = convert(&seconds); value != nullptr) {
         result = *value;
     }
     return result;
+}
+
+}  // namespace
+
+// 本地时间：`TimeMode::Local` 与按日 sink 的日界都走这里。
+auto localtime(std::time_t seconds) -> std::tm {
+    return convert_time(seconds, [](const std::time_t* value) { return std::localtime(value); });
+}
+
+// UTC 时间：`TimeMode::Utc` 的取时口径。
+auto gmtime(std::time_t seconds) -> std::tm {
+    return convert_time(seconds, [](const std::time_t* value) { return std::gmtime(value); });
 }
 
 // UTC 偏移（分钟），%z 使用。

@@ -168,6 +168,17 @@ public:
         formatter_->set_pattern(pattern);
     }
 
+    // 取时口径与 pattern 同属 formatter 配置：与 write 共用把锁，切换不会撕裂一次格式化。
+    auto set_time_mode(TimeMode mode) -> void {
+        std::lock_guard lock(mutex_);
+        formatter_->set_time_mode(mode);
+    }
+
+    auto time_mode() const -> TimeMode {
+        std::lock_guard lock(mutex_);
+        return formatter_->time_mode();
+    }
+
     // 空 formatter 会让 write / pattern 空解引用，因此在唯一入口处就拒绝。
     auto set_formatter(std::unique_ptr<Formatter> formatter) -> void {
         if (!formatter) {
@@ -263,6 +274,17 @@ public:
     auto set_pattern(std::size_t index, std::string_view pattern) -> void {
         at(index).set_pattern(pattern);
     }
+
+    // 为所有 sink 设置取时口径（扇出），以及逐 sink 的取时口径。
+    auto set_time_mode(TimeMode mode) -> void {
+        for (auto& sink : sinks_) {
+            sink.set_time_mode(mode);
+        }
+    }
+
+    auto set_time_mode(std::size_t index, TimeMode mode) -> void { at(index).set_time_mode(mode); }
+
+    auto time_mode(std::size_t index) const -> TimeMode { return at(index).time_mode(); }
 
     auto set_formatter(std::size_t index, std::unique_ptr<Formatter> formatter) -> void {
         at(index).set_formatter(std::move(formatter));
