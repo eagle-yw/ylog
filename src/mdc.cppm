@@ -2,30 +2,11 @@ export module ylog:mdc;
 
 import std;
 import :detail.mdc_text;
+// 值类型住在叶子分区 :mdc.types：拼接器与 MessageFields 都直接依赖它，本分区通过
+// export import 保持「`import ylog` 就能看到 MdcField / MdcSnapshot」这条公开面不变。
+export import :mdc.types;
 
 namespace ylog {
-
-// MDC 里一条字段的视图。key / value 借用快照的所有者——同步路径是线程局部上下文，
-// 异步路径是拥有型消息里的副本——只在快照存活期间有效。
-export struct MdcField {
-    std::string_view key;
-    std::string_view value;
-};
-
-// 一条消息携带的 MDC 快照：条目的借用视图，按 key 升序（与 spdlog 的 std::map 同序）。
-// 空态就是默认构造：不分配、不引用计数、不做原子操作，捕获时只有一次线程局部访问。
-export class MdcSnapshot {
-public:
-    MdcSnapshot() = default;
-    explicit MdcSnapshot(std::span<const MdcField> fields) : fields_(fields) {}
-
-    auto empty() const -> bool { return fields_.empty(); }
-    auto size() const -> std::size_t { return fields_.size(); }
-    auto fields() const -> std::span<const MdcField> { return fields_; }
-
-private:
-    std::span<const MdcField> fields_{};
-};
 
 namespace detail {
 
@@ -102,7 +83,7 @@ export auto get_context() -> std::string {
         if (!result.empty()) {
             result.push_back(' ');
         }
-        detail::append_mdc_pair(result, key, value);
+        detail::append_mdc_pair(result, MdcField{key, value});
     }
     return result;
 }

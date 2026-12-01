@@ -5,7 +5,7 @@ import :sink;
 import :sink.failure;
 import :sink.file.target;
 import :sink.file.lifecycle;
-import :clock;
+import :clock.now;
 import :detail.errors;
 import :detail.platform;
 

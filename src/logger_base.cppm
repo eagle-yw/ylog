@@ -9,16 +9,14 @@ import :backtrace;
 import :clock.types;
 import :clock;
 import :detail.errors;
+// FlushRequest 的 owner 是叶子分区 :flush：产出方（本分区）与消费方（:async.queue）
+// 都只 import 它，队列因此不必再认识整个公开基类。
+export import :flush;
 
 namespace ylog {
 
-// 一条消息触发的 flush 请求。触发规则的唯一定义点在 BasicLogger::flush_request()，
-// 执行时机则由投递路径决定：同步路径立即落盘，异步路径把它交给队列冻结目标
-// （序号点在入队时由队列补上）。级别随请求一起交出，让消费方能判断是哪条消息
-// 触发的，而不是只拿到一个 bool。
-export struct FlushRequest {
-    Level level{Level::Off};
-};
+// 一条消息触发的 flush 请求（`FlushRequest`）定义在 `ylog:flush`：触发规则的唯一定义点
+// 是本类的 `flush_request()`，执行时机由投递路径决定，值本身与两个消费方平级。
 
 // Logger 与 AsyncLogger 的公共面：名称、级别、创建期定型的 sink 集合、时钟与六个级别便捷方法。
 // 派生类只保留差异部分（同步直写 / 异步入队），公开继承让这些成员直接长在派生类上。

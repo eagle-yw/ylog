@@ -5,12 +5,15 @@ module;
 
 // 队列与 Flush 屏障的内部 owner。实现分区、且不导出任何名字：同一模块的 :async
 // 能用它，模块外既看不见也命名不了（同 :sink.file.lifecycle）。公开面因此只有 AsyncLogger。
+//
+// 只依赖 FlushRequest 的叶子分区 :flush，不 import 公开的 :logger.base——队列是最低的
+// 异步实现，不该为两个字段把 backtrace / formatter / sink / clock / message 全拖进来。
 module ylog:async.queue;
 
 import std;
 import :message;
 import :async.types;
-import :logger.base;
+import :flush;
 
 namespace ylog {
 namespace detail {
@@ -565,8 +568,8 @@ inline auto QueueBarrier::admit(OwnedMessage& message, std::optional<FlushReques
 
     if (position && flush_request) {
         // 罕见路径（flush_on 默认为 Off）：在屏障锁里登记目标。
-        // 请求值来自 BasicLogger::flush_request()，序号点在这里补上：请求在哪个位置
-        // 落地，屏障就冻结到哪个位置。
+        // 请求值由 BasicLogger::flush_request() 产出、经值为 `ylog:flush` 的 FlushRequest
+        // 传进来；序号点在这里补上：请求在哪个位置落地，屏障就冻结到哪个位置。
         auto lock = std::lock_guard{mutex_};
         if (flush_target_ == 0) {
             flush_target_ = *position + 1;

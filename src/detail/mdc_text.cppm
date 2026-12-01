@@ -4,20 +4,21 @@
 // 渲染、`%+` 的 `[k1:v1 k2:v2] ` 段。分隔符与 padding 的差异留在调用点（`%&` 每条各自
 // 参与宽度计算，`%+` 与 get_context 只用单空格连接），这里只拥有「键与值怎么拼」。
 //
-// 实现分区、不导出任何名字。入参是 string_view 而不是 MdcField：`MdcField` 定义在接口
-// 分区 `ylog:mdc`，本分区反向 import 会与 `:mdc` 对本分区的依赖成环。
+// 实现分区、不导出任何名字。入参是 `MdcField`：值类型在自己的叶子分区 `:mdc.types`，
+// 本分区与它同向依赖，因此不再需要卡 #2 那次 string_view 绕行。
 module ylog:detail.mdc_text;
 
 import std;
 
+import :mdc.types;
+
 namespace ylog::detail {
 
 // 写一条 `key:value`，不写分隔符。
-inline auto append_mdc_pair(std::string& dest, std::string_view key, std::string_view value)
-    -> void {
-    dest.append(key);
+inline auto append_mdc_pair(std::string& dest, const MdcField& field) -> void {
+    dest.append(field.key);
     dest.push_back(':');
-    dest.append(value);
+    dest.append(field.value);
 }
 
 }  // namespace ylog::detail

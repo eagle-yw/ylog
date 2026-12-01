@@ -8,9 +8,10 @@ export module ylog:formatter;
 import std;
 import :level;
 import :message;
-import :clock;
+import :clock.now;
 import :detail.errors;
 import :detail.mdc_text;
+import :mdc.types;
 import :detail.platform;
 
 namespace ylog {
@@ -742,7 +743,7 @@ private:
             auto content =
                 fields[index].key.size() + fields[index].value.size() + 1 + (last ? 0 : 1);
             scoped_padder pad(dest, info_, content);
-            detail::append_mdc_pair(dest, fields[index].key, fields[index].value);
+            detail::append_mdc_pair(dest, fields[index]);
             if (!last) {
                 dest.push_back(' ');
             }
@@ -831,7 +832,7 @@ private:
                 if (index != 0) {
                     dest.push_back(' ');
                 }
-                detail::append_mdc_pair(dest, fields[index].key, fields[index].value);
+                detail::append_mdc_pair(dest, fields[index]);
             }
             dest.append("] ");
         }

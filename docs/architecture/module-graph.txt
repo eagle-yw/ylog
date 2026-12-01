@@ -35,8 +35,8 @@ ylog:async -> ylog:logger.base
 ylog:async -> ylog:message
 ylog:async -> ylog:sink
 ylog:async -> ylog:staging   # why: 两条 log() 前导共用同一次生产
-ylog:async.queue -> ylog:async.types
-ylog:async.queue -> ylog:logger.base   # why: FlushRequest 定义在 BasicLogger 分区，卡 #1 待下沉
+ylog:async.queue -> ylog:async.types   # why: 入队单元与结算序号都是这个公开类型
+ylog:async.queue -> ylog:flush   # why: 入队时把 flush 请求结算成屏障目标，只依赖叶子不看基类
 ylog:async.queue -> ylog:message   # why: 队列元素即 Message
 ylog:backtrace -> ylog:detail.errors
 ylog:backtrace -> ylog:message   # why: 按 Message 的构造点捕获回溯
@@ -45,18 +45,21 @@ ylog:clock -> ylog:clock.tsc
 ylog:clock -> ylog:clock.types   # why: 聚合分区向三种实现提供同一时钟接口
 ylog:clock -> ylog:clock.user
 ylog:clock -> ylog:detail.errors
+ylog:clock.now -> ylog:clock.tsc
+ylog:clock.now -> ylog:clock.types   # why: 取时叶子唯一认识的类型面：Timestamp 与它的换算声明
 ylog:clock.system -> ylog:clock.types   # why: 实现 TimestampClock 接口
 ylog:clock.tsc -> ylog:clock.types   # why: 实现 TimestampClock 接口
 ylog:clock.types -> ylog:detail.errors
 ylog:clock.user -> ylog:clock.types   # why: 实现 TimestampClock 接口
-ylog:config -> ylog:detail.errors
 ylog:config -> ylog:level
-ylog:config -> ylog:registry
-ylog:formatter -> ylog:clock   # why: 时间字段经聚合入口取时
+ylog:detail.mdc_text -> ylog:mdc.types
+ylog:flush -> ylog:level
+ylog:formatter -> ylog:clock.now   # why: %e 族的初值只要一次墙钟，不需要认识时钟聚合
 ylog:formatter -> ylog:detail.errors
 ylog:formatter -> ylog:detail.mdc_text
 ylog:formatter -> ylog:detail.platform
 ylog:formatter -> ylog:level
+ylog:formatter -> ylog:mdc.types
 ylog:formatter -> ylog:message
 ylog:logger -> ylog:clock.types
 ylog:logger -> ylog:level
@@ -68,18 +71,23 @@ ylog:logger.base -> ylog:backtrace   # why: 基类持有回溯环
 ylog:logger.base -> ylog:clock   # why: 时间戳与 flush 阈值共用一个时钟入口
 ylog:logger.base -> ylog:clock.types
 ylog:logger.base -> ylog:detail.errors
+ylog:logger.base -> ylog:flush
 ylog:logger.base -> ylog:formatter
 ylog:logger.base -> ylog:level
 ylog:logger.base -> ylog:message
 ylog:logger.base -> ylog:sink
+ylog:logging -> ylog:config
+ylog:logging -> ylog:detail.errors
 ylog:logging -> ylog:level
 ylog:logging -> ylog:logger
 ylog:logging -> ylog:registry
 ylog:mdc -> ylog:detail.mdc_text
+ylog:mdc -> ylog:mdc.types
 ylog:message -> ylog:clock.types
 ylog:message -> ylog:detail.platform
 ylog:message -> ylog:level
 ylog:message -> ylog:mdc
+ylog:message -> ylog:mdc.types
 ylog:registry -> ylog:async
 ylog:registry -> ylog:detail.errors
 ylog:registry -> ylog:formatter
@@ -99,7 +107,7 @@ ylog:sink.file -> ylog:detail.errors
 ylog:sink.file -> ylog:sink
 ylog:sink.file -> ylog:sink.failure   # why: 三个文件 sink 共用失败锁存
 ylog:sink.file -> ylog:sink.file.target   # why: 文件 sink 用共用流目标
-ylog:sink.file.daily -> ylog:clock   # why: 按日切换要取墙钟
+ylog:sink.file.daily -> ylog:clock.now   # why: 换日判断只要一次墙钟
 ylog:sink.file.daily -> ylog:detail.errors
 ylog:sink.file.daily -> ylog:detail.platform
 ylog:sink.file.daily -> ylog:sink

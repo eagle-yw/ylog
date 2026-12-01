@@ -9,8 +9,11 @@ import std;
 import :level;
 import :clock.types;
 import :detail.platform;
-// MessageFields 携带 MDC 快照，导入方因此同时看到 mdc::put / get / get_context / clear。
-export import :mdc;
+// MessageFields 携带 MDC 快照，所以值类型要出现在本分区的接口上；但记录类型不该
+// 顺带把 put / get / get_context / clear 那套线程局部设施塞给每个导入方——设施的名字
+// 由 facade 的 :mdc 独家导出（见卡 #2）。
+import :mdc;
+export import :mdc.types;
 
 namespace ylog {
 

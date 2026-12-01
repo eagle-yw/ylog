@@ -22,7 +22,7 @@ Mermaid，GitHub 可直接渲染。
 | 异步是独立组件 | `AsyncLogger` 不实现 `Sink`，每个实例独占一个工作线程与有界队列 | [async.cppm](../../src/async.cppm) |
 | Registry 持有共享句柄 | `create`/`get` 交出 `shared_ptr`，`adopt` 接管调用方已构造的同步 `Logger`；`drop` 只摘除表项，最后一个句柄释放时才析构（异步组件此时排空） | [registry.cppm](../../src/registry.cppm) |
 | 默认 logger 是 Registry 槽位 | `default` 保留、懒创建、常驻；初始集合恰好一个 `StdoutSink` | [registry.cppm](../../src/registry.cppm) |
-| 环境变量级别是显式入口 | `load_env_levels()` 只在调用时读一次 `name=level` 列表；不自动读取，非法项与未知名字跳过并限频上报，不终止进程 | [config.cppm](../../src/config.cppm) |
+| 环境变量级别是显式入口 | `load_env_levels()` 只在调用时读一次 `name=level` 列表；不自动读取，非法项与未知名字跳过并限频上报，不终止进程。解析（`parse_level_overrides`，纯函数）在 `:config`，读环境与应用在 `:logging` | [config.cppm](../../src/config.cppm) · [logging.cppm](../../src/logging.cppm) |
 
 ## 2. 分层架构
 
@@ -33,8 +33,8 @@ flowchart TB
     end
 
     subgraph Public["公开面"]
-        LOGGING["ylog:logging<br/>自由函数 info / debug / ..."]
-        CFG["ylog:config<br/>load_env_levels"]
+        LOGGING["ylog:logging<br/>自由函数 info / debug / ...<br/>load_env_levels"]
+        CFG["ylog:config<br/>parse_level_overrides"]
         REG["Registry"]
         LOGGER["Logger"]
         ASYNC["AsyncLogger"]
@@ -161,8 +161,7 @@ flowchart BT
     subgraph L0["L0 · 1 个单元"]
         ylog["ylog"]
     end
-    subgraph L1["L1 · 7 个单元"]
-        ylog_config["ylog:config"]
+    subgraph L1["L1 · 6 个单元"]
         ylog_logging["ylog:logging"]
         ylog_sink_callback["ylog:sink.callback"]
         ylog_sink_file["ylog:sink.file"]
@@ -170,7 +169,8 @@ flowchart BT
         ylog_sink_file_rotating["ylog:sink.file.rotating"]
         ylog_sink_ringbuffer["ylog:sink.ringbuffer"]
     end
-    subgraph L2["L2 · 2 个单元"]
+    subgraph L2["L2 · 3 个单元"]
+        ylog_config["ylog:config"]
         ylog_registry["ylog:registry"]
         ylog_sink_file_target["ylog:sink.file.target"]
     end
@@ -180,31 +180,33 @@ flowchart BT
         ylog_sink_file_lifecycle["ylog:sink.file.lifecycle"]
         ylog_sink_stdout["ylog:sink.stdout"]
     end
-    subgraph L4["L4 · 3 个单元"]
+    subgraph L4["L4 · 4 个单元"]
         ylog_async_queue["ylog:async.queue"]
+        ylog_logger_base["ylog:logger.base"]
         ylog_sink_ostream["ylog:sink.ostream"]
         ylog_staging["ylog:staging"]
     end
-    subgraph L5["L5 · 3 个单元"]
+    subgraph L5["L5 · 5 个单元"]
         ylog_async_types["ylog:async.types"]
-        ylog_logger_base["ylog:logger.base"]
+        ylog_backtrace["ylog:backtrace"]
+        ylog_clock["ylog:clock"]
+        ylog_flush["ylog:flush"]
         ylog_sink_failure["ylog:sink.failure"]
     end
-    subgraph L6["L6 · 2 个单元"]
-        ylog_backtrace["ylog:backtrace"]
+    subgraph L6["L6 · 3 个单元"]
+        ylog_clock_system["ylog:clock.system"]
+        ylog_clock_user["ylog:clock.user"]
         ylog_sink["ylog:sink"]
     end
     subgraph L7["L7 · 1 个单元"]
         ylog_formatter["ylog:formatter"]
     end
     subgraph L8["L8 · 2 个单元"]
-        ylog_clock["ylog:clock"]
+        ylog_clock_now["ylog:clock.now"]
         ylog_message["ylog:message"]
     end
-    subgraph L9["L9 · 6 个单元"]
-        ylog_clock_system["ylog:clock.system"]
+    subgraph L9["L9 · 4 个单元"]
         ylog_clock_tsc["ylog:clock.tsc"]
-        ylog_clock_user["ylog:clock.user"]
         ylog_detail_platform["ylog:detail.platform"]
         ylog_level["ylog:level"]
         ylog_mdc["ylog:mdc"]
@@ -213,10 +215,10 @@ flowchart BT
         ylog_clock_types["ylog:clock.types"]
         ylog_detail_mdc_text["ylog:detail.mdc_text"]
     end
-    subgraph L11["L11 · 1 个单元"]
+    subgraph L11["L11 · 2 个单元"]
         ylog_detail_errors["ylog:detail.errors"]
+        ylog_mdc_types["ylog:mdc.types"]
     end
-    ylog --> ylog_config
     ylog --> ylog_logging
     ylog --> ylog_sink_callback
     ylog --> ylog_sink_file
@@ -224,24 +226,32 @@ flowchart BT
     ylog --> ylog_sink_file_rotating
     ylog --> ylog_sink_ringbuffer
     ylog_async --> ylog_async_queue
+    ylog_async --> ylog_logger_base
     ylog_async --> ylog_staging
     ylog_async_queue --> ylog_async_types
-    ylog_async_queue --> ylog_logger_base
+    ylog_async_queue --> ylog_flush
+    ylog_async_queue --> ylog_message
     ylog_backtrace --> ylog_message
     ylog_clock --> ylog_clock_system
     ylog_clock --> ylog_clock_tsc
     ylog_clock --> ylog_clock_user
+    ylog_clock_now --> ylog_clock_tsc
     ylog_clock_system --> ylog_clock_types
     ylog_clock_tsc --> ylog_clock_types
     ylog_clock_types --> ylog_detail_errors
     ylog_clock_user --> ylog_clock_types
-    ylog_config --> ylog_registry
-    ylog_formatter --> ylog_clock
+    ylog_config --> ylog_level
+    ylog_detail_mdc_text --> ylog_mdc_types
+    ylog_flush --> ylog_level
+    ylog_formatter --> ylog_clock_now
     ylog_formatter --> ylog_message
     ylog_logger --> ylog_logger_base
     ylog_logger --> ylog_staging
     ylog_logger_base --> ylog_backtrace
+    ylog_logger_base --> ylog_clock
+    ylog_logger_base --> ylog_flush
     ylog_logger_base --> ylog_sink
+    ylog_logging --> ylog_config
     ylog_logging --> ylog_registry
     ylog_mdc --> ylog_detail_mdc_text
     ylog_message --> ylog_clock_types
@@ -276,7 +286,8 @@ flowchart BT
 | `Level` | [level.cppm](../../src/level.cppm) | 严重性枚举、名称表与字符串解析 | 过滤决策 |
 | `SourceLocation` | [message.cppm](../../src/message.cppm) | 在调用点捕获文件/行号/函数 | 持有字符串 |
 | `Message` | [message.cppm](../../src/message.cppm) | 元信息 + 已格式化文本的只读视图 | 文本生命周期 |
-| `MdcSnapshot` / `ylog::mdc` | [mdc.cppm](../../src/mdc.cppm) | 线程局部上下文与构造点快照视图（空态不分配） | 输出格式与 padding |
+| `MdcField` / `MdcSnapshot` | [mdc_types.cppm](../../src/mdc_types.cppm) | 字段借用视图与构造点快照视图（空态不分配） | 线程局部存储、输出格式与 padding |
+| `ylog::mdc` | [mdc.cppm](../../src/mdc.cppm) | 线程局部上下文的 put / get / get_context / clear / snapshot | 类型的形状 |
 | `TimestampClock` / `Timestamp` | [clock_types.cppm](../../src/clock/clock_types.cppm) | 时钟源接口与时间戳捕获类型 | 具体取时方式 |
 | `TscClock` / `SystemClock` / `UserClock` | [clock/](../../src/clock) | 三种内置时钟的实现 | 时钟选择 |
 | `PatternFormatter` | [formatter.cppm](../../src/formatter.cppm) | pattern 编译、时间缓存、颜色区间 | 写输出设备 |
@@ -289,7 +300,8 @@ flowchart BT
 | `ManualPumpLogger` | [async.cppm](../../src/async.cppm) | 与 `AsyncLogger` 同一份队列/投递实现，消费方是调用线程（诊断接缝） | 生产代码 |
 | `QueueBarrier` | [async_queue.cppm](../../src/async_queue.cppm) | 有界队列、序号、溢出策略、停止排空 | 格式化与 I/O |
 | `Registry` | [registry.cppm](../../src/registry.cppm) | 按名称创建/接管/查找/摘除、default 槽位、控制面（level / flush / pattern） | 热路径写入 |
-| `load_env_levels` | [config.cppm](../../src/config.cppm) | `name=level` 解析、按名字扇出到 Registry、非法项汇总上报 | 自动读取、按 sink 配置 |
+| `parse_level_overrides` | [config.cppm](../../src/config.cppm) | `name=level` 的纯解析、非法项汇总 | 读环境、碰 Registry |
+| `load_env_levels` | [logging.cppm](../../src/logging.cppm) | 读环境、应用解析结果、限频上报 | 解析规则本身 |
 
 ## 5. 运行时结构与线程模型
 

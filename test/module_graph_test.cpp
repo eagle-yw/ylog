@@ -305,6 +305,20 @@ TEST(ModuleGraphExternalImportTest, AcceptsTheFacadeOnly) {
         module_graph::find_external_partition_imports("import ylog;\nimport std;\n").empty());
 }
 
+TEST(ModuleGraphBuildTest, ExportsAreTransitive) {
+    // facade 导出 :logger，:logger 又 export import :staging —— staging 也在公开面上。
+    const auto units = std::vector<module_graph::unit>{
+        unit_of("export module ylog;\nexport import :logger;\n"),
+        unit_of("export module ylog:logger;\nexport import :staging;\n"),
+        unit_of("export module ylog:staging;\n"),
+        unit_of("module ylog:helper;\n"),
+    };
+
+    const auto graph = module_graph::build_graph(units);
+
+    EXPECT_EQ(graph.public_partitions, (std::vector<std::string>{"ylog:logger", "ylog:staging"}));
+}
+
 TEST(ModuleGraphCheckTest, ReportsEmptyDeclarationOnceInsteadOfPerEdge) {
     const auto problems =
         module_graph::check(module_graph::declaration{}, module_graph::build_graph(sample_units()));

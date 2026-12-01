@@ -329,23 +329,38 @@ auto build_graph(const std::vector<unit>& units) -> graph {
     auto result = graph{};
     constexpr auto primary = std::string_view{"ylog"};
 
+    auto exported_by = std::map<std::string, std::vector<std::string>>{};
+    auto public_set = std::set<std::string>{};
+
     for (const auto& entry : units) {
         result.partitions.push_back(entry.module);
+        exported_by[entry.module] = entry.exported;
         if (entry.module == primary) {
-            result.public_partitions = entry.exported;
+            public_set.insert(entry.exported.begin(), entry.exported.end());
         }
         for (const auto& target : entry.imports) {
             result.edges.push_back({entry.module, target});
         }
     }
 
+    // `export import` 是传递的：facade 导出 `:async`，而 `:async` 自己又 `export import
+    // :async.types`，于是 `async.types` 也在公开面上。只认 facade 的直接导出会把它误判成
+    // 实现面，理由就从「真实的边界」退化成检查器的口径 bug。
+    auto pending = std::vector<std::string>{public_set.begin(), public_set.end()};
+    while (!pending.empty()) {
+        const auto current = pending.back();
+        pending.pop_back();
+        for (const auto& next : exported_by[current]) {
+            if (public_set.insert(next).second) {
+                pending.push_back(next);
+            }
+        }
+    }
+    result.public_partitions.assign(public_set.begin(), public_set.end());
+
     std::ranges::sort(result.partitions);
     result.partitions.erase(std::unique(result.partitions.begin(), result.partitions.end()),
                             result.partitions.end());
-    std::ranges::sort(result.public_partitions);
-    result.public_partitions.erase(
-        std::unique(result.public_partitions.begin(), result.public_partitions.end()),
-        result.public_partitions.end());
     std::ranges::sort(result.edges);
     result.edges.erase(std::unique(result.edges.begin(), result.edges.end()), result.edges.end());
 

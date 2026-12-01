@@ -211,3 +211,35 @@ TEST(ConfigTest, AppliesToReservedDefaultSlot) {
 
     registry.default_logger().set_level(previous);
 }
+// 纯解析：不读环境、不碰 Registry。这条接缝的存在就是卡 #3 的收获——解析逻辑
+// 不再只能通过全局副作用观测。
+TEST(ConfigParseTest, SplitsNamesAndLevelsInOrder) {
+    const auto parsed = ylog::parse_level_overrides(" a = Debug , b=Warning ,, ");
+
+    ASSERT_EQ(parsed.entries.size(), 2U);
+    EXPECT_EQ(parsed.entries[0].name, "a");
+    EXPECT_EQ(parsed.entries[0].level, ylog::Level::Debug);
+    EXPECT_EQ(parsed.entries[1].name, "b");
+    EXPECT_EQ(parsed.entries[1].level, ylog::Level::Warning);
+    EXPECT_TRUE(parsed.rejected.empty());
+}
+
+TEST(ConfigParseTest, RejectsMalformedEntriesButKeepsTheRest) {
+    const auto parsed = ylog::parse_level_overrides("good=Info,noequal,=Trace,bad=Verbose");
+
+    ASSERT_EQ(parsed.entries.size(), 1U);
+    EXPECT_EQ(parsed.entries.front().name, "good");
+    ASSERT_EQ(parsed.rejected.size(), 3U);
+    EXPECT_EQ(parsed.rejected[0], "noequal");
+    EXPECT_EQ(parsed.rejected[1], "=Trace");
+    EXPECT_EQ(parsed.rejected[2], "bad=Verbose");
+}
+
+// 同名项不在这里折叠：应用顺序决定结果，后者覆盖前者。
+TEST(ConfigParseTest, KeepsDuplicateNamesSoApplyOrderDecides) {
+    const auto parsed = ylog::parse_level_overrides("dup=Info,dup=Error");
+
+    ASSERT_EQ(parsed.entries.size(), 2U);
+    EXPECT_EQ(parsed.entries[0].level, ylog::Level::Info);
+    EXPECT_EQ(parsed.entries[1].level, ylog::Level::Error);
+}

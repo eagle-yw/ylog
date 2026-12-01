@@ -1,6 +1,6 @@
-// 时钟模块的聚合面：把三种时钟实现收在一个入口后面，并提供
-// 「Timestamp → 墙钟」的唯一换算点。它是实现分区，只服务模块内部的 Message /
-// BasicLogger / formatter / 按日 sink；公开面只有 `:clock.types` 的类型与配置枚举。
+// 时钟模块的聚合面：把三种时钟实现收在一个入口后面，按配置创建时钟。
+// 它是实现分区，只服务模块内部的创建期分派（BasicLogger 构造时选一次源）；
+// 公开面只有 `:clock.types` 的类型与配置枚举，取时与换算在 `:clock.now`。
 module ylog:clock;
 
 import std;
@@ -11,12 +11,6 @@ import :clock.user;
 import :detail.errors;
 
 namespace ylog {
-
-// ylog:clock.types 中声明的公开换算入口。tsc 为零表示捕获时已经换算好
-// （System / User / TSC 回退）；真实换算留在本实现分区的 tsc 里。
-auto resolve(Timestamp timestamp) noexcept -> std::chrono::system_clock::time_point {
-    return timestamp.is_tsc() ? detail::resolve_tsc(timestamp.tsc) : timestamp.value;
-}
 
 namespace detail {
 
@@ -35,10 +29,6 @@ auto make_clock(ClockSpec spec) -> std::unique_ptr<TimestampClock> {
     ylog::detail::errors::fail_config<std::invalid_argument>("未知的 ClockSourceType");
     std::unreachable();
 }
-
-// 给不是 Message 的调用方（按日 sink、formatter 初始化）直接取墙钟。
-// TSC 实现只在模块内部可见，这里是唯一的取时入口。
-auto now() noexcept -> std::chrono::system_clock::time_point { return resolve(capture()); }
 
 }  // namespace detail
 }  // namespace ylog

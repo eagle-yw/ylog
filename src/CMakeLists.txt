@@ -2,8 +2,10 @@
 set(YLOG_MODULE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/ylog.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/level.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/mdc_types.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/mdc.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/message.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/flush.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/staging.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/backtrace.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/formatter.cppm
@@ -22,6 +24,7 @@ set(YLOG_MODULE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/clock/clock_tsc.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/clock/clock_system.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/clock/clock_user.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/clock/clock_now.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/clock/clock.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/sinks/sink.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/sinks/sink_failure.cppm
