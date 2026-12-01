@@ -10,6 +10,7 @@ import :level;
 import :message;
 import :clock;
 import :detail.errors;
+import :detail.mdc_text;
 import :detail.platform;
 
 namespace ylog {
@@ -741,9 +742,7 @@ private:
             auto content =
                 fields[index].key.size() + fields[index].value.size() + 1 + (last ? 0 : 1);
             scoped_padder pad(dest, info_, content);
-            dest.append(fields[index].key);
-            dest.push_back(':');
-            dest.append(fields[index].value);
+            detail::append_mdc_pair(dest, fields[index].key, fields[index].value);
             if (!last) {
                 dest.push_back(' ');
             }
@@ -832,9 +831,7 @@ private:
                 if (index != 0) {
                     dest.push_back(' ');
                 }
-                dest.append(fields[index].key);
-                dest.push_back(':');
-                dest.append(fields[index].value);
+                detail::append_mdc_pair(dest, fields[index].key, fields[index].value);
             }
             dest.append("] ");
         }

@@ -66,13 +66,18 @@ public:
     auto record(const Message& message) -> void {
         // 复制在锁外：多生产者下锁只保护槽位，不承担分配与拷贝的串行化。
         // 回溯是 log() 内的旁路，分配失败只能丢掉这一条——异常不能穿出日志热路径。
+        // 但「丢掉」不等于「静默」：与 load_env_levels 同口径，经默认 ErrorHandler
+        // 限频上报（静态持有一份窗口，OOM 风暴下每秒也只报一条）。
         auto entry = std::shared_ptr<OwnedMessage>{};
         auto captured = ylog::detail::errors::guard_call(
             [&entry, &message] {
                 entry = std::make_shared<OwnedMessage>();
                 entry->assign(message);
             },
-            [](std::string_view) {});
+            [](std::string_view what) {
+                static auto report = ylog::detail::errors::make_default_err_handler();
+                report(std::format("回溯条目捕获失败，本条记录未进环: {}", what));
+            });
         if (!captured) {
             return;
         }

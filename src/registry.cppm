@@ -44,7 +44,7 @@ namespace ylog {
 // 槽位可替换：replace_default_logger() 把调用方交出的句柄装进槽位，旧句柄原样交回。
 // 热路径不为此取锁——槽位当前对象的裸指针缓存在 default_current_ 里，替换时原子更新。
 // 引用契约因此改写为：旧对象由调用方持有，替换既不销毁也不改写它，所以替换之前取到的
-// 引用在调用方握着旧句柄期间仍然有效。
+// 引用在调用方握着旧句柄期间仍然有效。Registry 不为旧对象保活：句柄一丢，引用随之作废。
 export inline constexpr std::string_view default_logger_name = "default";
 
 namespace detail {
@@ -165,8 +165,8 @@ public:
     // 热路径也不必为每次取用做一次引用计数。
     //
     // 快路径读 default_current_，不取锁：这个指针只在槽位创建与替换时写入，读到的
-    // 永远是槽位此刻持有的那个对象。替换之前取到的引用同样有效：旧对象由
-    // retired_defaults_ 保活到 Registry 析构（见 replace_default_logger）。
+    // 永远是槽位此刻持有的那个对象。替换之前取到的引用有效期与旧句柄相同，Registry
+    // 不为它保活（见 replace_default_logger）。
     auto default_logger() -> Logger& {
         if (auto* current = default_current_.load(std::memory_order_acquire)) {
             return *current;
@@ -178,8 +178,9 @@ public:
     }
 
     // 替换默认槽位：交出的句柄成为新的默认 logger，旧句柄原样交回。替换不销毁也不改写
-    // 旧对象；它同时由 Registry 保活到析构，因此替换前取到的引用不会悬垂，调用方手里的
-    // 旧句柄仍可继续使用。槽位尚未懒创建时本函数就是安装，此时没有旧句柄，返回空。
+    // 旧对象，所有权随旧句柄一并回到调用方——Registry 不再持有它，也就不会为它保活。
+    // 因此「替换前取到的引用」的有效期等于调用方握着旧句柄的时间：句柄一丢，引用作废。
+    // 槽位尚未懒创建时本函数就是安装，此时没有旧句柄，返回空。
     //
     // 空句柄是调用方违约：槽位必须始终指向一个对象，拒绝时不留下任何改动。
     // 这是配置期操作，与 create 一样抛；日志热路径不经过这里。
@@ -189,8 +190,7 @@ public:
                 "replace_default_logger 需要一个非空句柄：槽位必须指向一个对象");
         }
         std::lock_guard lock(mutex_);
-        return DefaultSlot::replace(entries_, std::move(logger), default_current_,
-                                    retired_defaults_);
+        return DefaultSlot::replace(entries_, std::move(logger), default_current_);
     }
 
     // 创建异步组件。保留名 default 与任何已占用的名字都拒绝。
@@ -401,11 +401,12 @@ private:
         // 替换：调用方持锁。旧句柄交回，新句柄装进槽位，热路径指针随之原子更新。
         // 槽位为空时等价于安装，旧句柄为空。控制句柄随 Entry 一起重绑，set_level /
         // set_pattern / flush_all 因此立刻作用于新对象。
+        //
+        // 旧对象不在本函数里留存：交回的句柄是它唯一的所有者，引用契约因此与调用方的
+        // 持有期等长（理由见类头的「引用契约」）。
         static auto replace(Table& entries,
                             std::shared_ptr<Logger> logger,
-                            std::atomic<Logger*>& current,
-                            std::vector<std::shared_ptr<Logger>>& retired)
-            -> std::shared_ptr<Logger> {
+                            std::atomic<Logger*>& current) -> std::shared_ptr<Logger> {
             auto previous = std::shared_ptr<Logger>{};
             auto it = entries.find(default_logger_name);
             if (it != entries.end()) {
@@ -417,11 +418,8 @@ private:
                                       Entry::for_sync(std::move(logger)))
                          .first;
             }
-            // 旧对象在这里只交出、不销毁：热路径可能已经取到指向它的裸指针，
-            // 由 Registry 保活到进程结束，替换前取得的引用因此永不悬垂。
-            if (previous) {
-                retired.push_back(previous);
-            }
+            // 旧对象只交出、不销毁、不留存：热路径可能已取到指向它的裸指针，那条引用
+            // 的有效期由调用方握着 previous 的时间决定，Registry 不替它兜底。
             current.store(it->second.synchronous.get(), std::memory_order_release);
             return previous;
         }
@@ -432,9 +430,8 @@ private:
     // 热路径的当前默认对象：所有权仍在 entries_ 里，这里只是一份指针缓存。
     // 只在槽位创建与替换时写，读侧无锁。
     std::atomic<Logger*> default_current_{nullptr};
-    // 被替换下来的默认 logger：热路径可能仍持有指向它们的裸指针，因此保活到 Registry
-    // 析构。替换是配置期低频操作，累积量可忽略；重复替换同一句柄只会多一份引用计数。
-    std::vector<std::shared_ptr<Logger>> retired_defaults_;
+    // 不保留被替换下来的默认 logger：所有权随 replace_default_logger() 的返回值回到
+    // 调用方。保活会让反复替换无界累积对象，也会把「谁拥有旧 logger」变成两个答案。
     mutable std::mutex mutex_;
 };
 

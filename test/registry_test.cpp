@@ -345,8 +345,9 @@ TEST(RegistryTest, ReplacingDefaultLeavesPreviousLoggerUsable) {
     EXPECT_EQ(old_output, "still alive\n");
 }
 
-// 替换前取到的引用必须一直有效：Registry 保活旧对象，即使调用方丢掉了旧句柄。
-TEST(RegistryTest, ReplacingDefaultKeepsPriorReferenceValid) {
+// 替换前取到的引用有效期与旧句柄等长：Registry 不保活旧对象，句柄一丢引用就作废，
+// 因此这里只断言「握着旧句柄期间」那一段——这与 :registry 类头的引用契约同口径。
+TEST(RegistryTest, PriorReferenceStaysValidWhileTheOldHandleIsHeld) {
     auto guard = DefaultSlotGuard{};
     auto& registry = guard.registry;
 
@@ -354,16 +355,19 @@ TEST(RegistryTest, ReplacingDefaultKeepsPriorReferenceValid) {
     auto old_logger = capturing_logger("pinned-default", &old_output);
     registry.replace_default_logger(old_logger);
 
-    // 热路径视角：只留下引用，不持有句柄。
+    // 热路径视角：只留下引用，句柄在调用方手里。
     auto& pinned = registry.default_logger();
     auto next_output = std::string{};
     auto previous = registry.replace_default_logger(capturing_logger("next-default", &next_output));
-    previous.reset();  // 调用方丢弃旧句柄，旧对象只剩 Registry 的保活
 
     EXPECT_EQ(pinned.name(), "pinned-default");
     pinned.info({}, "through old reference");
     EXPECT_EQ(old_output, "through old reference\n");
     EXPECT_EQ(next_output, "");
+
+    // Registry 不再为旧对象留第二份所有权：引用计数只有 old_logger 与 previous 两份。
+    ASSERT_EQ(previous, old_logger);
+    EXPECT_EQ(previous.use_count(), 2L) << "Registry 不应再保活被替换下来的 logger";
 }
 
 // 空句柄是调用方违约：槽位必须始终指向一个对象，拒绝时不留任何改动。

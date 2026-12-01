@@ -5,15 +5,6 @@ import std;
 import ylog;
 import test_support;
 
-namespace {
-
-// 每条用例自己收尾：线程局部上下文会活到线程结束，不清理就会跨用例泄漏。
-struct MdcScope {
-    ~MdcScope() { ylog::mdc::clear(); }
-};
-
-}  // namespace
-
 TEST(MdcTest, ContextRoundTripsThroughThePublicApi) {
     auto scope = MdcScope{};
     ylog::mdc::clear();

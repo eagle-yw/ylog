@@ -8,11 +8,6 @@ import test_support;
 
 namespace {
 
-// 每条用例自己收尾：线程局部上下文会活到线程结束，不清理就会跨用例泄漏。
-struct MdcScope {
-    ~MdcScope() { ylog::mdc::clear(); }
-};
-
 // 同步 logger 直写 sink：dump 之前先把实时写出的行清掉，剩下的才是重放。
 auto capture_logger(std::string& out,
                     std::string_view pattern = "%v",

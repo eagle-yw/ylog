@@ -291,13 +291,6 @@ TEST(LoggerTest, SetPatternRejectsNonPatternFormatter) {
 
 namespace {
 
-// 固定时刻的用户时钟：%H 的断言不依赖真实时间，也不跨秒。
-class fixed_clock_source final : public ylog::UserClockSource {
-public:
-    std::uint64_t nanoseconds{0};
-    auto now() -> std::uint64_t override { return nanoseconds; }
-};
-
 // 同一时刻的本地 / UTC 小时，期望值直接取自标准库的 localtime / gmtime。
 auto hour_text(std::chrono::system_clock::time_point time, bool utc) -> std::string {
     auto seconds = std::chrono::system_clock::to_time_t(time);
@@ -313,7 +306,7 @@ auto hour_text(std::chrono::system_clock::time_point time, bool utc) -> std::str
 
 TEST(LoggerTest, SetTimeModeFansOutToEverySinkAndStaysPerSink) {
     auto time = std::chrono::system_clock::time_point{std::chrono::seconds{1'795'000'230}};
-    auto clock = fixed_clock_source{};
+    auto clock = FixedClockSource{};
     clock.nanoseconds = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count());
 
@@ -351,7 +344,7 @@ TEST(LoggerTest, SetTimeModeFansOutToEverySinkAndStaysPerSink) {
 TEST(LoggerTest, SetFormatterKeepsTimeModeAcrossClones) {
     auto out = std::string{};
     auto time = std::chrono::system_clock::time_point{std::chrono::seconds{1'795'000'230}};
-    auto clock = fixed_clock_source{};
+    auto clock = FixedClockSource{};
     clock.nanoseconds = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count());
 

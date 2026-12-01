@@ -1,6 +1,7 @@
 export module ylog:mdc;
 
 import std;
+import :detail.mdc_text;
 
 namespace ylog {
 
@@ -94,15 +95,14 @@ export auto put(std::string_view key, std::string_view value) -> void {
 export auto get(std::string_view key) -> std::string { return detail::storage().get(key); }
 
 // 当前线程上下文的渲染形式 `k1:v1 k2:v2`；空上下文返回空串。
+// 单条 `key:value` 的拼法与 `%&` / `%+` 共用 detail::append_mdc_pair。
 export auto get_context() -> std::string {
     auto result = std::string{};
     for (const auto& [key, value] : detail::storage().context()) {
         if (!result.empty()) {
             result.push_back(' ');
         }
-        result.append(key);
-        result.push_back(':');
-        result.append(value);
+        detail::append_mdc_pair(result, key, value);
     }
     return result;
 }

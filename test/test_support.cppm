@@ -129,6 +129,19 @@ export struct ColoringCaptureSink {
     auto color_mode() const -> ylog::ColorMode { return mode; }
 };
 
+// MDC 是线程局部状态，会活到线程结束：用例靠它收尾，不清理就会跨用例泄漏。
+export struct MdcScope {
+    ~MdcScope() { ylog::mdc::clear(); }
+};
+
+// 固定时刻的用户时钟：时间相关的断言不依赖真实时间，也不会跨秒。
+export class FixedClockSource final : public ylog::UserClockSource {
+public:
+    std::uint64_t nanoseconds{0};
+
+    auto now() -> std::uint64_t override { return nanoseconds; }
+};
+
 // 轮询等待，避免用固定 sleep 猜 worker 的进度。
 export auto wait_until(const std::function<bool()>& predicate,
                        std::chrono::milliseconds timeout = std::chrono::milliseconds(2000))

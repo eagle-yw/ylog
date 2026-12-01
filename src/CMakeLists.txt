@@ -16,6 +16,7 @@ set(YLOG_MODULE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/config.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/logging.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/detail/errors.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/detail/mdc_text.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/detail/platform.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/clock/clock_types.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/clock/clock_tsc.cppm
