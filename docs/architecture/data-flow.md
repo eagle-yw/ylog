@@ -411,7 +411,8 @@ sequenceDiagram
 
 ## 9. 按日轮转：DailyFileSink
 
-按日边界由写入时的 `clock_()` 判定，到达本地下一个 00:00 时切换到 `{stem}_{YYYY-MM-DD}{ext}`。
+按日边界由写入时的 `config.clock()`（默认就是 `ylog::detail::now`）判定，到达本地下一个
+00:00 时切换到 `{stem}_{YYYY-MM-DD}{ext}`。
 保留策略只清理本进程运行期间由该 sink 创建的文件。与大小轮转共用 `file_target`：
 reopen 成功后才由策略提交边界与创建列表；失败时保持旧状态，下一次写入再次尝试。
 

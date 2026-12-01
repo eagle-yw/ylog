@@ -33,7 +33,7 @@ export struct Timestamp {
     auto is_tsc() const noexcept -> bool { return tsc != 0; }
 };
 
-// 把一次捕获换算成墙钟。公开声明在这里、定义在模块内部的 ylog:clock：
+// 把一次捕获换算成墙钟。公开声明在这里、定义在取时叶子 `ylog:clock.now`：
 // Message::timestamp() 是导出内联函数，只能引用可达的导出名字，不能直接调用
 // 非导出分区里的实现。
 export auto resolve(Timestamp timestamp) noexcept -> std::chrono::system_clock::time_point;
