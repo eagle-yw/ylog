@@ -22,7 +22,7 @@ namespace ylog {
 //   create_async("default", …) 无条件抛（见 private 的 DefaultSlot）。
 //
 // sink 集合在创建期定型：create 收完整的 LoggerConfig，之后只可逐 sink
-// 改 pattern。集合为空合法，语义是丢弃。
+// 改 pattern 与级别。集合为空合法，语义是丢弃。
 //
 // 所有权：表项由 shared_ptr 持有，create / get 交出共享句柄。drop()/drop_all()
 // 只回答「表项是否被摘除」，不承诺「对象已析构」——析构与异步排空归最后一个句柄：

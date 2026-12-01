@@ -10,7 +10,7 @@ import :clock.types;
 
 namespace ylog {
 
-// 创建期输入：sink 集合在这里定型，之后只可逐 sink 改 pattern，不可增删。
+// 创建期输入：sink 集合在这里定型，之后只可逐 sink 改 pattern 与级别，不可增删。
 // 集合为空是合法状态，语义等同于丢弃（与 NullSink 一致）。
 export struct LoggerConfig {
     std::string name{};

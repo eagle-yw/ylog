@@ -9,6 +9,35 @@ import std;
 import ylog;
 import test_support;
 
+namespace {
+
+// 只数 format 次数、固定输出一行的 formatter：用来证明被过滤的消息没进格式化。
+class CountingFormatter final : public ylog::Formatter {
+public:
+    explicit CountingFormatter(std::atomic<int>* calls) : calls_(calls) {}
+
+    auto format(const ylog::Message&, std::string& dest) -> ylog::ColorRange override {
+        calls_->fetch_add(1, std::memory_order_relaxed);
+        dest += "formatted\n";
+        return {};
+    }
+
+    auto clone() const -> std::unique_ptr<ylog::Formatter> override {
+        return std::make_unique<CountingFormatter>(*this);
+    }
+
+    auto pattern() const -> std::string_view override { return "%v"; }
+
+private:
+    std::atomic<int>* calls_;
+};
+
+auto make_message(ylog::Level level) -> ylog::Message {
+    return ylog::Message(level, "n", {}, "msg", std::chrono::system_clock::now());
+}
+
+}  // namespace
+
 TEST(SinkTest, FormatterSeamRejectsEmptyFormatter) {
     auto captured = std::string{};
     auto any =
@@ -41,6 +70,144 @@ TEST(GenericSinkTest, FanOutKeepsConfiguredSinkOrder) {
 
     EXPECT_EQ(order, "first;second;");
     EXPECT_EQ(store.last(1), std::vector<std::string>{"msg\n"});
+}
+
+TEST(SinkLevelTest, BelowThresholdSinkIsSkipped) {
+    auto all = std::string{};
+    auto warnings = std::string{};
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "per-sink-level",
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&all}, "%v"},
+                                  ylog::AnySink{CaptureSink{&warnings}, "%v"}),
+    });
+
+    // 新 sink 默认 Trace：不过滤，既有配置的写入行为不变。
+    EXPECT_EQ(logger.sink_level(1), ylog::Level::Trace);
+
+    logger.set_sink_level(1, ylog::Level::Warning);
+    EXPECT_EQ(logger.sink_level(1), ylog::Level::Warning);
+
+    logger.info({}, "info");
+    logger.warning({}, "warn");
+    logger.flush();
+
+    // 同一条消息只进入满足阈值的那一个 sink。
+    EXPECT_EQ(all, "info\nwarn\n");
+    EXPECT_EQ(warnings, "warn\n");
+}
+
+TEST(SinkLevelTest, LoggerLevelGatesBeforeSinkLevel) {
+    auto out = std::string{};
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "logger-level-first",
+        .level = ylog::Level::Warning,
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, "%v"}),
+    });
+    // sink 闸门放到最宽，logger 的 should_log 仍然先拦下低于 logger 级别的消息。
+    logger.set_sink_level(0, ylog::Level::Trace);
+
+    logger.info({}, "filtered by logger");
+    logger.warning({}, "kept");
+    logger.flush();
+
+    EXPECT_EQ(out, "kept\n");
+}
+
+TEST(SinkLevelTest, LoggerSetLevelDoesNotTouchSinkLevels) {
+    auto out = std::string{};
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "level-independence",
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, "%v"}),
+    });
+    logger.set_sink_level(0, ylog::Level::Error);
+
+    // 全体 set_level 仍然只改 logger 自己的闸门，sink 阈值各管各的。
+    logger.set_level(ylog::Level::Trace);
+    logger.warning({}, "warn");
+    EXPECT_EQ(out, "");
+    logger.error({}, "error");
+    EXPECT_EQ(out, "error\n");
+}
+
+TEST(SinkLevelTest, FilteredMessageIsNotFormatted) {
+    auto calls = std::atomic<int>{0};
+    auto out = std::string{};
+    auto sink = ylog::AnySink(CaptureSink{&out}, std::make_unique<CountingFormatter>(&calls));
+    sink.set_level(ylog::Level::Warning);
+
+    sink.write(make_message(ylog::Level::Info));
+    EXPECT_EQ(calls.load(std::memory_order_relaxed), 0);
+    EXPECT_TRUE(out.empty());
+
+    sink.write(make_message(ylog::Level::Warning));
+    EXPECT_EQ(calls.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(out, "formatted\n");
+}
+
+TEST(SinkLevelTest, OutOfRangeIndexIsRejected) {
+    auto out = std::string{};
+    auto logger = ylog::Logger(ylog::LoggerConfig{
+        .name = "sink-level-index",
+        .sinks = ylog::make_sinks(ylog::AnySink{CaptureSink{&out}, "%v"}),
+    });
+
+    EXPECT_THROW(logger.set_sink_level(1, ylog::Level::Info), std::invalid_argument);
+    EXPECT_THROW(logger.sink_level(1), std::invalid_argument);
+}
+
+TEST(SinkLevelTest, GateAppliesOnAsyncWorker) {
+    auto verbose = AsyncRecordingSink{std::make_shared<AsyncRecordingSink::State>()};
+    auto severe = AsyncRecordingSink{std::make_shared<AsyncRecordingSink::State>()};
+
+    auto logger = ylog::AsyncLogger(ylog::AsyncLoggerConfig{
+        .name = "async-per-sink-level",
+        .sinks = ylog::make_sinks(ylog::AnySink{verbose, "%v"}, ylog::AnySink{severe, "%v"}),
+    });
+    logger.set_sink_level(1, ylog::Level::Error);
+
+    logger.info({}, "info");
+    logger.error({}, "error");
+    logger.flush();  // 屏障：返回时两行都已投递给 sink
+
+    EXPECT_EQ(verbose.snapshot(), (std::vector<std::string>{"info\n", "error\n"}));
+    EXPECT_EQ(severe.snapshot(), (std::vector<std::string>{"error\n"}));
+}
+
+TEST(SinkLevelConcurrencyTest, LevelChangesRaceFreeWithWrites) {
+    auto out = std::string{};
+    auto sink = ylog::AnySink(CaptureSink{&out}, std::make_unique<ylog::PatternFormatter>("%v"));
+
+    constexpr int thread_count = 4;
+    constexpr int per_thread = 200;
+
+    auto writers = std::vector<std::jthread>{};
+    for (int tid = 0; tid < thread_count; ++tid) {
+        writers.emplace_back([&sink] {
+            for (int i = 0; i < per_thread; ++i) {
+                sink.write(make_message(ylog::Level::Info));
+            }
+        });
+    }
+    // 配置与写入并发：TSan 构建下这条用例的红线是数据竞争，而不是写入了多少行。
+    auto flip = std::jthread([&sink] {
+        for (int i = 0; i < 2000; ++i) {
+            sink.set_level(i % 2 == 0 ? ylog::Level::Warning : ylog::Level::Trace);
+        }
+    });
+    flip.join();
+    for (auto& writer : writers) {
+        writer.join();
+    }
+
+    // 末态可读、且只可能是两个阈值之一；被过滤的行不会出现在输出里。
+    auto final_level = sink.level();
+    EXPECT_TRUE(final_level == ylog::Level::Warning || final_level == ylog::Level::Trace);
+    for (auto pos = std::size_t{0}; pos < out.size();) {
+        auto end = out.find('\n', pos);
+        ASSERT_NE(end, std::string::npos) << "unterminated line at offset " << pos;
+        EXPECT_EQ(std::string_view(out).substr(pos, end - pos), "msg");
+        pos = end + 1;
+    }
 }
 
 TEST(SinkTest, SinkSetIsStructurallyImmutable) {

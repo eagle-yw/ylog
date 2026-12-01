@@ -94,6 +94,7 @@ inline auto apply_color(std::string& line, Level level, ColorRange range) -> voi
 //
 // 并发契约（每 sink 单锁）：mutex_ 同时保护 formatter 实例、配置变更（set_pattern /
 // set_formatter）与底层输出设备。write() 在锁内完成「格式化 → 上色 → 写出」。
+// 级别闸门是唯一的例外：它先于取锁判定，配置为 std::atomic<Level>（见 set_level）。
 //
 // 单锁意味着某线程等 I/O 时其他线程不能并行格式化，这是有意识的取舍：
 // PatternFormatter 缓存 tm，且自定义 flag 处理器按契约有状态（format 非 const），
@@ -124,10 +125,12 @@ public:
         -> AnySink& = delete ("sink 集合在创建期定型，AnySink 不可拷贝赋值");
 
     // 移动只在配置期发生（构造 sink 集合时 vector 扩容），锁不参与移动。
+    // 级别是元素配置，随元素一起搬走；atomic 不可移动，按值搬运。
     AnySink(AnySink&& other) noexcept
         : model_(std::move(other.model_)),
           formatter_(std::move(other.formatter_)),
-          color_mode_(other.color_mode_) {}
+          color_mode_(other.color_mode_),
+          level_(other.level()) {}
 
     // 不提供移动赋值：sink 集合在创建期定型，结构不可变由类型保证，
     // 而不是靠调用方自觉不替换元素。
@@ -138,6 +141,11 @@ public:
 
     // 格式化、上色与写出在同一次临界区内：锁外的并发格式化不再存在。
     auto write(const Message& message) -> void {
+        // 每 sink 的级别闸门先于格式化：被过滤的消息不取锁、不格式化、不分配。
+        // 与 logger 的 should_log 同属运行期可改配置，热路径只做一次 relaxed 读。
+        if (message.level() < level()) {
+            return;
+        }
         auto& scratch = detail::scratch_buffer();
         scratch.clear();
         std::lock_guard lock(mutex_);
@@ -180,6 +188,13 @@ public:
     // 颜色模式在 sink 构造期定型（Automatic 已解析成 Never/Always），热路径只读缓存。
     auto color_mode() const -> ColorMode { return color_mode_; }
 
+    // 每 sink 的级别闸门：低于该级别的消息不写入这个 sink，其它 sink 不受影响。
+    // 默认 Trace 表示不过滤，因此既有配置的行为不变。它与 logger 的级别是两把独立的
+    // 闸门：logger 的 should_log 先守门，这里只决定这条消息要不要进某个 sink。
+    // 配置期与热路径并发：atomic + relaxed，与 BasicLogger::level_ 同口径。
+    auto level() const -> Level { return level_.load(std::memory_order_relaxed); }
+    auto set_level(Level target) -> void { level_.store(target, std::memory_order_relaxed); }
+
 private:
     struct Concept {
         virtual ~Concept() = default;
@@ -209,7 +224,8 @@ private:
 
     std::unique_ptr<Concept> model_;
     std::unique_ptr<Formatter> formatter_;
-    ColorMode color_mode_;  // 构造期定型，write 热路径不再做虚调用
+    ColorMode color_mode_;                    // 构造期定型，write 热路径不再做虚调用
+    std::atomic<Level> level_{Level::Trace};  // 不进锁：与配置变更并发，只做 relaxed 读写
     mutable std::mutex mutex_;
 };
 
@@ -258,6 +274,11 @@ public:
             sink.set_formatter(prototype.clone());
         }
     }
+
+    // 逐 sink 的级别闸门：闸门本身落在 AnySink 上，这里只做下标访问与越界报告。
+    auto set_level(std::size_t index, Level level) -> void { at(index).set_level(level); }
+
+    auto level(std::size_t index) const -> Level { return at(index).level(); }
 
     // 同步路径：异常照常向外传播，行为与内联循环一致。
     auto write(const Message& message) -> void {

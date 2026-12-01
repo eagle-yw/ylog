@@ -23,6 +23,8 @@ TEST(LoggerTest, SharedBaseIsNameableThroughPublicImport) {
         logger.sink_count();
         logger.sink_pattern(0);
         logger.set_sink_pattern(0, "%v");
+        logger.set_sink_level(0, ylog::Level::Info);
+        logger.sink_level(0);
         logger.set_sink_formatter(0, std::unique_ptr<ylog::Formatter>{});
         logger.flush_on(ylog::Level::Error);
         logger.flush_level();

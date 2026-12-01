@@ -44,6 +44,10 @@ public:
     auto set_sink_pattern(std::size_t index, std::string_view pattern) -> void {
         sinks_.set_pattern(index, pattern);
     }
+    // 逐 sink 的级别闸门：低于该级别的消息不进入这个 sink，logger 自身的 should_log
+    // 仍然先守门。运行期可改，与写入并发安全（atomic + relaxed）。
+    auto sink_level(std::size_t index) const -> Level { return sinks_.level(index); }
+    auto set_sink_level(std::size_t index, Level level) -> void { sinks_.set_level(index, level); }
     auto set_sink_formatter(std::size_t index, std::unique_ptr<Formatter> formatter) -> void {
         if (!formatter) {
             ylog::detail::errors::fail_config<std::invalid_argument>(

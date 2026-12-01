@@ -49,7 +49,7 @@ int main() {
     // 它自带一个 StdoutSink。
     ylog::info({}, "no logger object needed");
 
-    // 自己建 logger 时，sink 集合在创建期一次给定，之后只可逐 sink 改 pattern。
+    // 自己建 logger 时，sink 集合在创建期一次给定，之后只可逐 sink 改 pattern 与级别。
     auto logger = ylog::Logger(ylog::LoggerConfig{
         .name = "app",
         .sinks = ylog::make_sinks(ylog::AnySink{ylog::StdoutSink{}, "%v"}),

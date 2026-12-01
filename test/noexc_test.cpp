@@ -155,6 +155,13 @@ auto logger_public_surface_behaves() -> void {
     check(first == "Info|hello\n" && second == "Info|hello\n",
           "set_formatter fans out to every sink");
 
+    // 每 sink 级别闸门同样只在配置期改元素，不依赖异常。
+    logger.set_sink_level(1, ylog::Level::Warning);
+    check(logger.sink_level(1) == ylog::Level::Warning, "per-sink level is readable");
+    logger.info({}, "filtered-by-sink");
+    check(first == "Info|hello\nInfo|filtered-by-sink\n" && second == "Info|hello\n",
+          "per-sink level filters only that sink");
+
     logger.flush_on(ylog::Level::Error);
     logger.warning({}, "below the threshold");
     check(flushes->load(std::memory_order_relaxed) == 0,

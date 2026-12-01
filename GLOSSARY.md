@@ -25,8 +25,11 @@ _Avoid_: 调用点、调用位置
 **Sink**：日志条目的输出目的地；通过 `Sink` concept 约束，决定一条已格式化的消息送往何处。
 _Avoid_: 输出器、handler、destination
 
-**Sink Set**：一个 logger 在创建期定型的 sink 集合，由 `LoggerConfig` / `AsyncLoggerConfig` 的 `sinks` 字段给出，用 `make_sinks(AnySink{...})` 拼装。创建后不可增删，只能逐 sink 改 pattern；空集合是合法状态，语义是丢弃。结构不可变由类型保证（`AnySink` 不可移动赋值）。
+**Sink Set**：一个 logger 在创建期定型的 sink 集合，由 `LoggerConfig` / `AsyncLoggerConfig` 的 `sinks` 字段给出，用 `make_sinks(AnySink{...})` 拼装。创建后不可增删，只能逐 sink 改 pattern 与级别；空集合是合法状态，语义是丢弃。结构不可变由类型保证（`AnySink` 不可移动赋值）。
 _Avoid_: sink 列表、输出列表、sink 注册表
+
+**Sink 级别**：单个 sink 的级别闸门（`AnySink::set_level`，公开入口 `set_sink_level(i, …)` / `sink_level(i)`），默认 `Trace` 即不过滤。低于它的消息不进入这个 sink，连格式化都不做，其它 sink 不受影响；logger 的 `should_log` 仍然先守门，因此一个 sink 的实际门槛是 logger 级别与 sink 级别中更高的那个。它是运行期可改配置（`std::atomic<Level>` + relaxed），与写入并发安全。
+_Avoid_: sink 阈值、sink filter、每 sink 日志级别
 
 **ColorMode**：Sink 对颜色的态度。`Never` 永不着色，`Always` 始终着色，`Automatic` 在配置期按输出是否连着终端定型为前两者之一。上色由 `AnySink` 执行，Sink 只用可选的 `color_mode()` 声明模式。
 _Avoid_: 彩色输出、color scheme

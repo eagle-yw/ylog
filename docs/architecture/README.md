@@ -15,7 +15,7 @@ Mermaid，GitHub 可直接渲染。
 | --- | --- | --- |
 | 单一模块入口 | 调用方只 `import ylog;`，内部按 partition 拆分 | [ylog.cppm](../../src/ylog.cppm) |
 | Sink 是唯一输出目的地接缝 | `Sink` concept 只要求 `write(std::string_view)`；`flush` / `color_mode` 由 `detail::sink_traits` 统一探测；内置 sink 的 I/O 失败（含轮转策略的设备动作）由 `failure_reporter` 按 latch / every 策略上报 | [sink.cppm](../../src/sinks/sink.cppm) |
-| sink 集合创建期定型 | 构造后不可增删，只能逐 sink 改 pattern / formatter；空集合合法，语义是丢弃 | [registry.cppm](../../src/registry.cppm) |
+| sink 集合创建期定型 | 构造后不可增删，只能逐 sink 改 pattern / 级别 / formatter；空集合合法，语义是丢弃 | [registry.cppm](../../src/registry.cppm) |
 | `Message` 是非拥有视图 | 同步路径借用 thread_local payload；异步路径由队列中的 `OwnedMessage` 拥有文本；元信息以公开聚合 `MessageFields` 交换 | [message.cppm](../../src/message.cppm) |
 | 窗口化文本只有一个拥有者 | `detail::owned_text` 同时持有缓冲与「本次已提交长度」，两条路径共用；`SourceLocation` 用 `stable()` / `borrowed()` 两种构造形态表达生命周期 | [message.cppm](../../src/message.cppm) |
 | MDC 快照在构造点捕获 | `MessageFields::mdc` 是视图：同步路径借用线程局部上下文，异步路径由 `detail::owned_mdc` 复制副本；空上下文不分配、不引用计数，`%&` 因此打印生产者上下文 | [mdc.cppm](../../src/mdc.cppm) |
@@ -256,7 +256,7 @@ flowchart BT
 | `TimestampClock` / `Timestamp` | [clock_types.cppm](../../src/clock/clock_types.cppm) | 时钟源接口与时间戳捕获类型 | 具体取时方式 |
 | `TscClock` / `SystemClock` / `UserClock` | [clock/](../../src/clock) | 三种内置时钟的实现 | 时钟选择 |
 | `PatternFormatter` | [formatter.cppm](../../src/formatter.cppm) | pattern 编译、时间缓存、颜色区间 | 写输出设备 |
-| `AnySink` | [sink.cppm](../../src/sinks/sink.cppm) | 类型擦除、格式化、上色、单锁 | 选择目的地 |
+| `AnySink` | [sink.cppm](../../src/sinks/sink.cppm) | 类型擦除、格式化、上色、单锁、每 sink 级别闸门 | 选择目的地 |
 | `SinkSet` | [sink.cppm](../../src/sinks/sink.cppm) | 顺序扇出、逐 sink 失败锁存 | 具体 I/O |
 | `BasicLogger` | [logger_base.cppm](../../src/logger_base.cppm) | 名称/级别/flush 阈值/sink 集合/级别便捷方法 | 写入策略 |
 | `detail::staging` | [staging.cppm](../../src/staging.cppm) | 生产前导、两个 adapter、重入契约 | 具体 logger 的投递决定 |
@@ -286,6 +286,8 @@ flowchart LR
 - 无额外线程；格式化、上色、I/O 都在调用线程完成。
 - 同步路径上自定义 sink 抛出的异常会沿 `SinkSet::write` 向调用方传播，后续 sink 不再执行；
   内置 sink 的 I/O 失败不抛，走各自的 `err_handler`。
+- 每个 `AnySink` 有自己的级别闸门（默认 `Trace`，即不过滤）：低于它的消息连格式化都不做。
+  logger 的 `should_log` 仍是最先的守门人，某个 sink 的实际门槛是两者中更高的那个。
 - `flush_on(Level)` 在本次写出后立即 `flush()`。
 
 ### 5.2 异步 AsyncLogger
@@ -319,6 +321,7 @@ flowchart LR
 | 位置 | 保护对象 | 规则 |
 | --- | --- | --- |
 | `BasicLogger::level_` / `flush_level_` | 运行期可改配置 | `std::atomic` + relaxed 读写，热路径只读一次 |
+| `AnySink::level_` | 每 sink 的级别闸门 | 同口径：`std::atomic` + relaxed；`write` 在取锁与格式化之前读一次 |
 | `AnySink::mutex_` | formatter 实例、pattern 变更、底层输出设备 | 格式化、上色与写出在同一次临界区；格式化与 I/O 不重叠 |
 | `QueueBarrier::mutex_` | 队列、序号、屏障状态 | 锁内不做 sink I/O，不调 `ErrorHandler` |
 | `QueueBarrier` 三个条件变量 | 有活可干 / 有空间 / 已落盘 | `cv_ready_`、`cv_space_`、`cv_flushed_` 各司其职 |
@@ -333,8 +336,8 @@ flowchart LR
 ## 6. 关键不变量
 
 1. **sink 集合结构不可变**：`SinkSet` 没有 append，也不交出可移动的 `AnySink` 视图；逐 sink
-   只能经 `sink_count()` / `sink_pattern(i)` / `set_sink_pattern(i, …)` / `set_sink_formatter(i, …)`
-   配置，pattern 查询返回快照。
+   只能经 `sink_count()` / `sink_pattern(i)` / `set_sink_pattern(i, …)` / `sink_level(i)` /
+   `set_sink_level(i, …)` / `set_sink_formatter(i, …)` 配置，pattern 查询返回快照。
 2. **`Message` 只在投递期间有效**：同步路径活到 `SinkSet::write` 返回，异步路径活到
    `OwnedMessage` 析构。没有 API 返回或保存 `Message`。
 3. **异步文本缓冲互换**：staging、槽位与批次条目用 `owned_text::swap` 传递缓冲与有效
