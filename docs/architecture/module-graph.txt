@@ -67,7 +67,7 @@ ylog:logger -> ylog:logger.base
 ylog:logger -> ylog:message
 ylog:logger -> ylog:sink
 ylog:logger -> ylog:staging   # why: 同步路径的生产前导
-ylog:logger.base -> ylog:backtrace   # why: 基类持有回溯环
+ylog:logger.base -> ylog:backtrace   # why: 基类持有回溯环，只经 enable/disable/dump 三动作
 ylog:logger.base -> ylog:clock   # why: 时间戳与 flush 阈值共用一个时钟入口
 ylog:logger.base -> ylog:clock.types
 ylog:logger.base -> ylog:detail.errors

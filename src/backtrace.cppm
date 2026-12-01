@@ -1,6 +1,12 @@
 // 回溯：把最近若干条记录留成拥有型副本，供 BasicLogger::dump_backtrace() 在调用线程重放。
 // 这是实现分区，不导出任何名字——公开面只有 BasicLogger 上的三个方法。
 //
+// 对上契约（`logger.base → backtrace` 那条边的 interface，就是这个形状）：
+// `enable(capacity)` / `disable()` / `dump(callback)` 三个动作，别的一个都不给。
+// 不提供 size / peek / 遍历 / 取单条：环的内部形状不外泄，公开面因此长不出第二条取数
+// 路径，也不会出现「基类顺手读一下环」这类让它重新变宽的需求。新增能力请先问
+// 「这是不是第四个动作」——是的话，先把前三个收窄。
+//
 // 语义（整仓唯一陈述点）：
 // - 条目就是拥有型消息（detail::OwnedMessage::assign）：文本、来源字符串、MDC 快照、
 //   线程 id 与时间戳都在捕获点复制，因此 dump 看到的是捕获当时的状态，而不是 dump 时

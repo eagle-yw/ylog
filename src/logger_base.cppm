@@ -5,6 +5,8 @@ import :level;
 import :message;
 import :formatter;
 import :sink;
+// 只经 enable / disable / dump 三个动作使用回溯环（协议写在 :backtrace 的头注释里）：
+// 这条边是公开面到实现分区的最窄形状，别让它长回去。
 import :backtrace;
 import :clock.types;
 import :clock;
