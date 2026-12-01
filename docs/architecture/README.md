@@ -20,7 +20,7 @@ Mermaid，GitHub 可直接渲染。
 | 窗口化文本只有一个拥有者 | `detail::owned_text` 同时持有缓冲与「本次已提交长度」，两条路径共用；`SourceLocation` 用 `stable()` / `borrowed()` 两种构造形态表达生命周期 | [message.cppm](../../src/message.cppm) |
 | MDC 快照在构造点捕获 | `MessageFields::mdc` 是视图：同步路径借用线程局部上下文，异步路径由 `detail::owned_mdc` 复制副本；空上下文不分配、不引用计数，`%&` 因此打印生产者上下文 | [mdc.cppm](../../src/mdc.cppm) |
 | 异步是独立组件 | `AsyncLogger` 不实现 `Sink`，每个实例独占一个工作线程与有界队列 | [async.cppm](../../src/async.cppm) |
-| Registry 持有共享句柄 | `create`/`get` 交出 `shared_ptr`；`drop` 只摘除表项，最后一个句柄释放时才析构（异步组件此时排空） | [registry.cppm](../../src/registry.cppm) |
+| Registry 持有共享句柄 | `create`/`get` 交出 `shared_ptr`，`adopt` 接管调用方已构造的同步 `Logger`；`drop` 只摘除表项，最后一个句柄释放时才析构（异步组件此时排空） | [registry.cppm](../../src/registry.cppm) |
 | 默认 logger 是 Registry 槽位 | `default` 保留、懒创建、常驻；初始集合恰好一个 `StdoutSink` | [registry.cppm](../../src/registry.cppm) |
 
 ## 2. 分层架构
@@ -264,7 +264,7 @@ flowchart BT
 | `AsyncLogger` | [async.cppm](../../src/async.cppm) | 入队、工作线程、丢弃上报、flush 屏障 | Sink 协议实现 |
 | `ManualPumpLogger` | [async.cppm](../../src/async.cppm) | 与 `AsyncLogger` 同一份队列/投递实现，消费方是调用线程（诊断接缝） | 生产代码 |
 | `QueueBarrier` | [async_queue.cppm](../../src/async_queue.cppm) | 有界队列、序号、溢出策略、停止排空 | 格式化与 I/O |
-| `Registry` | [registry.cppm](../../src/registry.cppm) | 按名称创建/查找/摘除、default 槽位、控制面（level / flush / pattern） | 热路径写入 |
+| `Registry` | [registry.cppm](../../src/registry.cppm) | 按名称创建/接管/查找/摘除、default 槽位、控制面（level / flush / pattern） | 热路径写入 |
 
 ## 5. 运行时结构与线程模型
 

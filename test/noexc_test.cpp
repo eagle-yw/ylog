@@ -461,6 +461,18 @@ auto main() -> int {
     check(registry.drop("noexc-app"), "registry drops logger");
     check(registry.drop("noexc-async"), "registry drops async logger");
 
+    // 接管外部构造的同步 logger：同一个对象进表，drop 之后外部句柄仍然可用。
+    auto adopted_output = std::string{};
+    auto adopted = std::make_shared<ylog::Logger>(ylog::LoggerConfig{
+        .name = "noexc-adopted",
+        .sinks = ylog::make_sinks(ylog::AnySink{Capture{&adopted_output}, "%v"}),
+    });
+    registry.adopt(adopted);
+    check(registry.get("noexc-adopted") == adopted, "adopt 交出同一个对象");
+    check(registry.drop("noexc-adopted"), "接管的条目可摘除");
+    adopted->info({}, "kept");
+    check(adopted_output == "kept\n", "drop 之后外部句柄仍然可用");
+
     // 默认槽位可替换：旧句柄交回调用方，自由函数随即跟着原子缓存切到新对象。
     registry.default_logger();  // 先把旧槽位逼出来，替换才有对象可交回
     auto replaced_output = std::string{};

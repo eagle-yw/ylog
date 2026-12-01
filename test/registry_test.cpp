@@ -397,6 +397,115 @@ TEST(RegistryTest, ReplacingDefaultUnderConcurrentLogging) {
     EXPECT_EQ(&ylog::default_logger(), first.get()) << "最后一轮装的是 first";
 }
 
+// 接管：外部构造的同步 logger 按自己的名字进表，get 交出的正是调用方手里那个对象。
+TEST(RegistryTest, AdoptRegistersExistingLoggerUnderItsName) {
+    auto registry = ylog::Registry{};
+    auto captured = std::string{};
+    auto logger = capturing_logger("adopted", &captured);
+
+    registry.adopt(logger);
+
+    EXPECT_EQ(registry.get("adopted"), logger);
+    EXPECT_TRUE(registry.contains("adopted"));
+
+    // 表项与调用方共用所有权：同一个对象，写入照旧落到它自己的 sink。
+    logger->info({}, "kept");
+    EXPECT_EQ(captured, "kept\n");
+
+    // 表项的控制句柄与创建路径同源：按名字改级别、flush_all 也作用于这个对象。
+    EXPECT_TRUE(registry.set_level("adopted", ylog::Level::Warning));
+    EXPECT_EQ(logger->level(), ylog::Level::Warning);
+    EXPECT_NO_THROW(registry.flush_all());
+}
+
+// 重名与 create 同一条后置条件：拒绝且不留改动，两条创建入口可互换。
+TEST(RegistryTest, AdoptRejectsOccupiedName) {
+    auto registry = ylog::Registry{};
+    auto first_output = std::string{};
+    auto second_output = std::string{};
+    auto first = capturing_logger("taken", &first_output);
+
+    registry.adopt(first);
+    EXPECT_THROW(registry.adopt(capturing_logger("taken", &second_output)), std::invalid_argument);
+    EXPECT_EQ(registry.get("taken"), first) << "失败的接管不改动已注册的对象";
+
+    // 接管留下的也是普通条目：create 照旧拒绝这个已被占用的名字。
+    EXPECT_THROW(registry.create(ylog::LoggerConfig{.name = "taken"}), std::invalid_argument);
+
+    registry.create(ylog::LoggerConfig{.name = "created-first"});
+    EXPECT_THROW(registry.adopt(capturing_logger("created-first", &second_output)),
+                 std::invalid_argument);
+}
+
+// 保留名先于查表生效：名字叫 default 的对象不得经接管进入命名表。
+TEST(RegistryTest, AdoptRejectsReservedDefaultName) {
+    auto registry = ylog::Registry{};
+    auto output = std::string{};
+
+    EXPECT_THROW(registry.adopt(capturing_logger("default", &output)), std::invalid_argument);
+
+    // 拒绝不留槽位：contains 仍为 false，槽位之后照旧由懒创建定型。
+    EXPECT_FALSE(registry.contains(ylog::default_logger_name));
+    EXPECT_EQ(registry.get(ylog::default_logger_name), nullptr);
+
+    auto& slot = registry.default_logger();
+    EXPECT_EQ(registry.get(ylog::default_logger_name).get(), &slot)
+        << "接管没有把保留名变成普通条目";
+}
+
+// 空句柄是调用方违约：没有对象可接管，也没有名字可查。
+TEST(RegistryTest, AdoptRejectsNullHandle) {
+    auto registry = ylog::Registry{};
+
+    EXPECT_THROW(registry.adopt(nullptr), std::invalid_argument);
+    EXPECT_THROW(registry.adopt(std::shared_ptr<ylog::Logger>{}), std::invalid_argument);
+}
+
+// 表项只交还它那一份所有权：drop 之后调用方的句柄仍然指着活对象。
+TEST(RegistryTest, AdoptedHandleOutlivesDrop) {
+    auto registry = ylog::Registry{};
+    auto output = std::string{};
+    auto logger = capturing_logger("adopted-drop", &output);
+
+    registry.adopt(logger);
+    EXPECT_TRUE(registry.drop("adopted-drop"));
+    EXPECT_FALSE(registry.contains("adopted-drop"));
+    EXPECT_EQ(registry.get("adopted-drop"), nullptr);
+
+    logger->info({}, "after-drop");
+    EXPECT_EQ(output, "after-drop\n");
+}
+
+// 自由函数只走 default 槽位：接管的条目因此可以整个装进槽位，之后自由函数写到它。
+TEST(RegistryTest, AdoptedLoggerCanTakeTheDefaultSlot) {
+    auto guard = DefaultSlotGuard{};
+    auto& registry = guard.registry;
+    auto captured = std::string{};
+    auto logger = capturing_logger("adopted-default", &captured);
+
+    registry.adopt(logger);
+    registry.replace_default_logger(registry.get("adopted-default"));
+
+    ylog::info({}, "routed");
+    EXPECT_EQ(captured, "routed\n");
+    EXPECT_EQ(&ylog::default_logger(), logger.get());
+
+    // 槽位另持一份句柄：摘除表项不影响已经装进槽位的对象。
+    EXPECT_TRUE(registry.drop("adopted-default"));
+    ylog::info({}, "still routed");
+    EXPECT_EQ(captured, "routed\nstill routed\n");
+}
+
+// 接管只对同步 logger 开口：AsyncLogger 与 Logger 之间没有继承关系，类型层面就传不进来。
+static_assert(std::is_invocable_v<decltype(&ylog::Registry::adopt),
+                                  ylog::Registry&,
+                                  std::shared_ptr<ylog::Logger>>,
+              "同步 logger 可以接管");
+static_assert(!std::is_invocable_v<decltype(&ylog::Registry::adopt),
+                                   ylog::Registry&,
+                                   std::shared_ptr<ylog::AsyncLogger>>,
+              "异步组件不能接管：worker 生命周期与配置封板另开一单");
+
 // drop 的后置条件只有一条：表项被摘除。析构与排空归最后一个句柄——这条口径
 // 与 HandlesOutliveDropUntilLastRelease 成对，注释与行为因此一致。
 TEST(RegistryTest, DropOnlyRemovesTheEntry) {

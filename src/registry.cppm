@@ -15,16 +15,17 @@ namespace ylog {
 //
 // 命名规则：
 // - 一个名字只能属于一个组件；
-// - create() / create_async() 对已占用的名字一律抛（含保留名 default）；
+// - create() / create_async() / adopt() 对已占用的名字一律抛（含保留名 default）；
 // - default 只能经 default_logger() 获得，或由调用方经 replace_default_logger() 替换；
 // - get() / get_async() 按类型查找，名字属于另一类时返回空句柄；
 // - default 是保留名：从进程开始就属于同步 Logger，与槽位是否已经懒创建无关，
-//   create_async("default", …) 无条件抛（见 private 的 DefaultSlot）。
+//   create / create_async / adopt 带这个名字一律抛（见 private 的 DefaultSlot）。
 //
 // sink 集合在创建期定型：create 收完整的 LoggerConfig，之后只可逐 sink
 // 改 pattern 与级别。集合为空合法，语义是丢弃。
 //
-// 所有权：表项由 shared_ptr 持有，create / get 交出共享句柄。drop()/drop_all()
+// 所有权：表项由 shared_ptr 持有，create / get 交出共享句柄，adopt() 接管的正是调用方
+// 手里那份句柄（同一个对象，不复制也不改写）。drop()/drop_all()
 // 只回答「表项是否被摘除」，不承诺「对象已析构」——析构与异步排空归最后一个句柄：
 // 没有其它句柄时它们发生在 drop() 返回之前，仍有句柄时推迟到那次释放。
 // 句柄本身因此自带有效期，不存在「裸指针被 drop 悬垂」。
@@ -132,6 +133,34 @@ public:
         auto created = std::make_shared<Logger>(std::move(config));
         entries_.try_emplace(std::move(name), Entry::for_sync(created));
         return created;
+    }
+
+    // 接管外部已经构造好的同步 logger：按它自己的名字进表，此后 get(name) 交回同一个对象。
+    // 名字是对象的一部分（日志行里带的就是它），所以不另收一个名字参数——键与输出里的名字
+    // 不一致，只会让人以为表里有两个组件。
+    //
+    // 后置条件与 create 同一条：已占用的名字（含保留名 default）与空句柄一律拒绝，且拒绝时
+    // 不留任何改动。接管只增加一个持有者：调用方手里那份句柄、表项与 get 交回的句柄共享
+    // 同一个对象，不复制也不改写。
+    auto adopt(std::shared_ptr<Logger> logger) -> void {
+        if (!logger) {
+            ylog::detail::errors::fail_config<std::invalid_argument>(
+                "adopt 需要一个非空句柄：接管的对象必须已经构造");
+        }
+        // 名字先复制一份再动句柄：视图指着对象内部，和 std::move(logger) 放进同一个实参表
+        // 就依赖了未指定的求值顺序。
+        auto name = std::string(logger->name());
+        if (DefaultSlot::is_reserved(name)) {
+            ylog::detail::errors::fail_config<std::invalid_argument>(
+                "default 是保留名，只能经 Registry::default_logger() 获得，"
+                "或用 Registry::replace_default_logger() 替换");
+        }
+        std::lock_guard lock(mutex_);
+        if (entries_.contains(name)) {
+            ylog::detail::errors::fail_config<std::invalid_argument>(
+                std::format("logger 名称已被占用: {}", name));
+        }
+        entries_.try_emplace(std::move(name), Entry::for_sync(std::move(logger)));
     }
 
     // 默认 logger：保留名的唯一创建路径，初始 sink 集合就是一个 StdoutSink。
