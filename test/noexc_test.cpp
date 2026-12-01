@@ -436,6 +436,23 @@ auto main() -> int {
     check(registry.drop("noexc-app"), "registry drops logger");
     check(registry.drop("noexc-async"), "registry drops async logger");
 
+    // 默认槽位可替换：旧句柄交回调用方，自由函数随即跟着原子缓存切到新对象。
+    registry.default_logger();  // 先把旧槽位逼出来，替换才有对象可交回
+    auto replaced_output = std::string{};
+    auto replaced = std::make_shared<ylog::Logger>(ylog::LoggerConfig{
+        .name = "noexc-default",
+        .sinks = ylog::make_sinks(ylog::AnySink{Capture{&replaced_output}, "%v"}),
+    });
+    auto previous = registry.replace_default_logger(replaced);
+    check(previous != nullptr, "replace_default_logger 交回旧句柄");
+
+    ylog::info({}, "replaced");
+    check(replaced_output == "replaced\n", "替换后自由函数写入新默认对象");
+    check(&ylog::default_logger() == replaced.get(), "default_logger() 返回新对象");
+
+    check(registry.replace_default_logger(std::move(previous)) == replaced,
+          "换回原对象时交回的正是被替换掉的那个句柄");
+
     // 异步基础路径：构造 → 记录 → flush，flush 返回时行必须已落盘。
     auto async_state = std::make_shared<MeasuredSink::State>();
     {

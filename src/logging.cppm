@@ -7,17 +7,16 @@ import :registry;
 
 namespace ylog {
 
-// 默认 logger 就是 Registry 中名为 default 的常驻槽位，与 create("default") 得到同一个
-// 实例。槽位与它的初始 sink 集合都由 Registry::default_logger() 建立，
-// 本分区只缓存引用：热路径因此无锁，实例归 Registry 持有，且
-// drop("default") 被拒绝，所以这个引用不会悬垂。
+// 默认 logger 就是 Registry 中名为 default 的常驻槽位。槽位与它的初始 sink 集合都由
+// Registry::default_logger() 建立，实例归 Registry 持有，且 drop("default") 被拒绝。
+//
+// 这里不缓存引用：槽位可以被替换（Registry::replace_default_logger），函数内静态引用
+// 会一直指着替换之前那个对象。热路径的无锁取用改由 Registry 内部维护的当前对象指针
+// 提供——缓存只有放在替换发生的地方，才能在替换时原子更新。
 //
 // 分区名不能叫 default：它是关键字，模块分区名只接受标识符。本分区与 :logger 分开，
 // 是因为 :registry 依赖 :logger，写进 :logger 会造成分区循环。
-export auto default_logger() -> Logger& {
-    static Logger& instance = Registry::instance().default_logger();
-    return instance;
-}
+export auto default_logger() -> Logger& { return Registry::instance().default_logger(); }
 
 export auto set_level(Level target) -> void { default_logger().set_level(target); }
 export auto set_pattern(std::string_view pattern) -> void { default_logger().set_pattern(pattern); }

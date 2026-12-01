@@ -275,8 +275,10 @@ sequenceDiagram
 
 ## 6. Registry：default logger 懒创建
 
-`default_logger()` 缓存 Registry 中 `default` 槽位的引用，热路径因此不需要查表加锁。
-槽位由 `Registry::default_logger()` 懒创建，初始 sink 集合恰好一个 `StdoutSink`。
+`ylog::default_logger()` 只是转发到 `Registry::default_logger()`；缓存放在 Registry 里：热路径
+读一个原子指针 `default_current_`，既不查表也不取锁。槽位由 `Registry::default_logger()` 懒创建，
+初始 sink 集合恰好一个 `StdoutSink`；替换（`replace_default_logger()`）时同一个指针原子换向新
+对象。缓存不能留在 `ylog:logging`：函数内静态引用会一直指着替换之前那个对象。
 
 ```mermaid
 sequenceDiagram
@@ -289,9 +291,10 @@ sequenceDiagram
     participant S as StdoutSink
 
     C->>LG: info({}, ...)
-    LG->>LG: static Logger 引用 instance = ...
-    alt 首次调用
-        LG->>R: default_logger()
+    LG->>R: default_logger()
+    alt default_current_ 非空
+        R-->>LG: *default_current_
+    else 首次调用
         R->>R: lock mutex_
         R->>D: obtain(entries_)
         alt entries_ 中没有 default
@@ -301,8 +304,8 @@ sequenceDiagram
         else 已存在
             D-->>R: 返回既有 Logger
         end
+        R->>R: default_current_.store(&logger, release)
         R-->>LG: Logger 引用
-        LG->>LG: 缓存引用
     end
     LG->>L: log(loc, Level::Info, fmt, args...)
 ```
@@ -311,7 +314,9 @@ sequenceDiagram
 
 - `default` 是保留名：`create_async("default", ...)` 无条件拒绝，且不留槽位。
 - 槽位懒创建：首次使用前 `contains("default")` 为 `false`。
-- 槽位常驻：`drop("default")` 返回 `false`，`drop_all()` 跳过它，保证缓存的引用不悬垂。
+- 槽位常驻：`drop("default")` 返回 `false`，`drop_all()` 跳过它。
+- 槽位可替换：`replace_default_logger()` 装进新句柄、交回旧句柄；替换既不销毁也不改写旧对象，
+  所以替换之前取到的引用在调用方握着旧句柄期间仍然有效。
 
 ## 7. Registry：创建与摘除
 

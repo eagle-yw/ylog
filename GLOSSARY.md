@@ -112,5 +112,5 @@ _Avoid_: 丢弃统计、溢出次数
 **Registry**：按名称管理 `Logger` 实例的集中位置，负责创建、查找与移除；创建是 sink 集合的定型点。表项由 `shared_ptr` 持有，`create` / `get` 交出共享句柄；`drop` 只摘除表项，最后一个句柄释放时才析构。已占用的名字（含保留名 `default`）一律拒绝，创建只有这一条后置条件。控制面（`set_level` / `set_pattern` / `flush_all`）经 `detail::logger_control` 对所有条目各走一圈，不再为同步 / 异步各写一份分支。
 _Avoid_: 日志管理器、factory
 
-**Default 槽位**：Registry 中名为 `default` 的常驻条目，由 `Registry::default_logger()` 独家创建，初始 Sink Set 就是一个 `StdoutSink`；不可摘除，因为自由函数缓存了它的引用。`default` 是**保留名**：它先于槽位创建生效，`create_async("default")` 无条件拒绝且不留槽位，而 `contains("default")` 在首次使用前仍为 `false`。
+**Default 槽位**：Registry 中名为 `default` 的常驻条目，由 `Registry::default_logger()` 独家懒创建，初始 Sink Set 就是一个 `StdoutSink`；不可摘除，自由函数经它落到槽位当前对象。`Registry::replace_default_logger()` 可替换或安装它：新句柄装进槽位、旧句柄交回调用方且不被销毁也不被改写，热路径经 Registry 内部一个原子指针缓存切到新对象（自由函数分区不再缓存引用）。`default` 是**保留名**：它先于槽位创建生效，`create("default")` 与 `create_async("default")` 都无条件拒绝且不留槽位，而 `contains("default")` 在首次使用前仍为 `false`。
 _Avoid_: 全局 logger、根 logger、默认实例

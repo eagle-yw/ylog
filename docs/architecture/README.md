@@ -343,8 +343,8 @@ flowchart LR
 6. **异步失败不上抛**：worker 上的 sink 失败、丢弃、覆盖、停止后入队都收敛到
    `ErrorHandler`；同步路径上自定义 sink 抛出的异常则照常传播（内置 sink 自行上报）。
    异步生产者线程上的格式化异常不受 worker 的异常守卫覆盖，会向 `log()` 调用方传播。
-7. **default 槽位不可摘除**：`default_logger()` 缓存了引用，`drop("default")` 恒为 `false`，
-   `drop_all()` 跳过它。
+7. **default 槽位不可摘除**：`drop("default")` 恒为 `false`，`drop_all()` 跳过它；替换
+   （`replace_default_logger()`）只换槽位指向的对象，不动表项，旧对象交回调用方。
 
 ## 7. 扩展点
 
