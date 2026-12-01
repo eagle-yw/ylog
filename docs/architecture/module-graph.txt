@@ -1,0 +1,131 @@
+# ylog 的模块依赖表：唯一真相，检查器只读、从不改写这个文件。
+#
+# 一行一条边，必须按 (源, 目标) 字典序排列；新增一个 import 就在这里补一行。
+# 跨公开/实现边界的边（`ylog.cppm` 导出的分区与未导出的分区之间）必须写 `# why:`，
+# 这是这张表同时充当技术债清单的方式；删掉理由会让 ctest 变红。
+#
+# 分区的存在性不在这里声明：由 src/CMakeLists.txt 的模块表与各文件的 `module` 行决定，
+# 所以零出边的分区（如 ylog:level）不会出现在下面。
+#
+ylog -> ylog:async
+ylog -> ylog:clock.types
+ylog -> ylog:config
+ylog -> ylog:formatter
+ylog -> ylog:level
+ylog -> ylog:logger
+ylog -> ylog:logger.base
+ylog -> ylog:logging
+ylog -> ylog:mdc
+ylog -> ylog:message
+ylog -> ylog:registry
+ylog -> ylog:sink
+ylog -> ylog:sink.callback
+ylog -> ylog:sink.file
+ylog -> ylog:sink.file.daily
+ylog -> ylog:sink.file.rotating
+ylog -> ylog:sink.ostream
+ylog -> ylog:sink.ringbuffer
+ylog -> ylog:sink.stdout
+ylog:async -> ylog:async.queue   # why: 异步实现私有的队列，投递与 flush 屏障都在这
+ylog:async -> ylog:async.types   # why: 队列单元的公开类型
+ylog:async -> ylog:clock.types
+ylog:async -> ylog:detail.errors
+ylog:async -> ylog:level
+ylog:async -> ylog:logger.base
+ylog:async -> ylog:message
+ylog:async -> ylog:sink
+ylog:async -> ylog:staging   # why: 两条 log() 前导共用同一次生产
+ylog:async.queue -> ylog:async.types
+ylog:async.queue -> ylog:logger.base   # why: FlushRequest 定义在 BasicLogger 分区，卡 #1 待下沉
+ylog:async.queue -> ylog:message   # why: 队列元素即 Message
+ylog:backtrace -> ylog:detail.errors
+ylog:backtrace -> ylog:message   # why: 按 Message 的构造点捕获回溯
+ylog:clock -> ylog:clock.system
+ylog:clock -> ylog:clock.tsc
+ylog:clock -> ylog:clock.types   # why: 聚合分区向三种实现提供同一时钟接口
+ylog:clock -> ylog:clock.user
+ylog:clock -> ylog:detail.errors
+ylog:clock.system -> ylog:clock.types   # why: 实现 TimestampClock 接口
+ylog:clock.tsc -> ylog:clock.types   # why: 实现 TimestampClock 接口
+ylog:clock.types -> ylog:detail.errors
+ylog:clock.user -> ylog:clock.types   # why: 实现 TimestampClock 接口
+ylog:config -> ylog:detail.errors
+ylog:config -> ylog:level
+ylog:config -> ylog:registry
+ylog:formatter -> ylog:clock   # why: 时间字段经聚合入口取时
+ylog:formatter -> ylog:detail.errors
+ylog:formatter -> ylog:detail.mdc_text
+ylog:formatter -> ylog:detail.platform
+ylog:formatter -> ylog:level
+ylog:formatter -> ylog:message
+ylog:logger -> ylog:clock.types
+ylog:logger -> ylog:level
+ylog:logger -> ylog:logger.base
+ylog:logger -> ylog:message
+ylog:logger -> ylog:sink
+ylog:logger -> ylog:staging   # why: 同步路径的生产前导
+ylog:logger.base -> ylog:backtrace   # why: 基类持有回溯环
+ylog:logger.base -> ylog:clock   # why: 时间戳与 flush 阈值共用一个时钟入口
+ylog:logger.base -> ylog:clock.types
+ylog:logger.base -> ylog:detail.errors
+ylog:logger.base -> ylog:formatter
+ylog:logger.base -> ylog:level
+ylog:logger.base -> ylog:message
+ylog:logger.base -> ylog:sink
+ylog:logging -> ylog:level
+ylog:logging -> ylog:logger
+ylog:logging -> ylog:registry
+ylog:mdc -> ylog:detail.mdc_text
+ylog:message -> ylog:clock.types
+ylog:message -> ylog:detail.platform
+ylog:message -> ylog:level
+ylog:message -> ylog:mdc
+ylog:registry -> ylog:async
+ylog:registry -> ylog:detail.errors
+ylog:registry -> ylog:formatter
+ylog:registry -> ylog:level
+ylog:registry -> ylog:logger
+ylog:registry -> ylog:sink
+ylog:registry -> ylog:sink.stdout
+ylog:sink -> ylog:detail.errors
+ylog:sink -> ylog:formatter
+ylog:sink -> ylog:level
+ylog:sink -> ylog:message
+ylog:sink.callback -> ylog:detail.errors
+ylog:sink.callback -> ylog:sink
+ylog:sink.failure -> ylog:detail.errors
+ylog:sink.failure -> ylog:sink   # why: 失败锁存是 AnySink 的策略
+ylog:sink.file -> ylog:detail.errors
+ylog:sink.file -> ylog:sink
+ylog:sink.file -> ylog:sink.failure   # why: 三个文件 sink 共用失败锁存
+ylog:sink.file -> ylog:sink.file.target   # why: 文件 sink 用共用流目标
+ylog:sink.file.daily -> ylog:clock   # why: 按日切换要取墙钟
+ylog:sink.file.daily -> ylog:detail.errors
+ylog:sink.file.daily -> ylog:detail.platform
+ylog:sink.file.daily -> ylog:sink
+ylog:sink.file.daily -> ylog:sink.failure   # why: 共用失败锁存
+ylog:sink.file.daily -> ylog:sink.file.lifecycle   # why: 共用文件生命周期
+ylog:sink.file.daily -> ylog:sink.file.target   # why: 共用流目标
+ylog:sink.file.lifecycle -> ylog:detail.errors
+ylog:sink.file.lifecycle -> ylog:sink   # why: 生命周期服务于 sink 家族
+ylog:sink.file.lifecycle -> ylog:sink.failure
+ylog:sink.file.rotating -> ylog:detail.errors
+ylog:sink.file.rotating -> ylog:sink
+ylog:sink.file.rotating -> ylog:sink.failure   # why: 共用失败锁存
+ylog:sink.file.rotating -> ylog:sink.file.lifecycle   # why: 共用文件生命周期
+ylog:sink.file.rotating -> ylog:sink.file.target   # why: 共用流目标
+ylog:sink.file.target -> ylog:sink   # why: 流目标由 sink 家族共用
+ylog:sink.file.target -> ylog:sink.failure
+ylog:sink.file.target -> ylog:sink.file.lifecycle
+ylog:sink.ostream -> ylog:detail.errors
+ylog:sink.ostream -> ylog:detail.platform
+ylog:sink.ostream -> ylog:sink
+ylog:sink.ostream -> ylog:sink.failure   # why: 共用失败锁存
+ylog:sink.ringbuffer -> ylog:detail.errors
+ylog:sink.ringbuffer -> ylog:sink
+ylog:sink.stdout -> ylog:detail.errors
+ylog:sink.stdout -> ylog:sink
+ylog:sink.stdout -> ylog:sink.ostream
+ylog:staging -> ylog:clock.types   # why: 生产前导捕获时间戳类型
+ylog:staging -> ylog:level   # why: 生产前导读级别闸门
+ylog:staging -> ylog:message   # why: 生产前导构造 Message

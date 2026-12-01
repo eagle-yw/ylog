@@ -148,117 +148,126 @@ flowchart TB
 
 ## 3. 模块依赖图
 
-箭头表示 `import` 方向（A → B 表示 A 依赖 B）。为避免连线过多，省略了各层到
-`ylog:detail.errors` / `ylog:detail.platform` 的支撑依赖。
+下面这块由 `module_graph_check --emit --write` 生成，描述 `src/**/*.cppm` 的真实 import，不要手改。
+箭头表示 `import` 方向（A → B 表示 A 依赖 B）。
 
+图是视图：只画传递归约后的边（`a → c` 若能由 `a → b → c` 推出就不画），并按最长路径秩分组。
+完整契约在 [`module-graph.txt`](module-graph.txt)——一条边一行，跨公开/实现边界的边带理由，
+检查器双向比对，多一行少一行都会让 `ctest` 变红。
+
+<!-- module-graph:begin -->
 ```mermaid
 flowchart BT
-    LEVEL["ylog:level"]
-    CLOCKTYPES["ylog:clock.types"]
-    CLOCK["ylog:clock"]
-    MDC["ylog:mdc"]
-    STAGING["ylog:staging"]
-    MESSAGE["ylog:message"]
-    FORMATTER["ylog:formatter"]
-    SINK["ylog:sink"]
-    FAILURE["ylog:sink.failure"]
-    OSTREAM["ylog:sink.ostream"]
-    STDOUT["ylog:sink.stdout"]
-    FILE["ylog:sink.file"]
-    LIFE["ylog:sink.file.lifecycle"]
-    TARGET["ylog:sink.file.target"]
-    ROT["ylog:sink.file.rotating"]
-    DAILY["ylog:sink.file.daily"]
-    CALLBACK["ylog:sink.callback"]
-    RING["ylog:sink.ringbuffer"]
-    BASE["ylog:logger.base"]
-    LOGGER["ylog:logger"]
-    QUEUE["ylog:async.queue"]
-    ASYNCTYPES["ylog:async.types"]
-    ASYNC["ylog:async"]
-    REGISTRY["ylog:registry"]
-    CONFIG["ylog:config"]
-    LOGGING["ylog:logging"]
-    FACADE["ylog（主接口单元）"]
-
-    MESSAGE --> LEVEL
-    MESSAGE --> CLOCKTYPES
-    MESSAGE --> MDC
-    STAGING --> MESSAGE
-    STAGING --> LEVEL
-    CLOCK --> CLOCKTYPES
-    FORMATTER --> MESSAGE
-    FORMATTER --> CLOCK
-    SINK --> FORMATTER
-    FAILURE --> SINK
-    OSTREAM --> SINK
-    OSTREAM --> FAILURE
-    STDOUT --> OSTREAM
-    FILE --> SINK
-    FILE --> FAILURE
-    FILE --> TARGET
-    LIFE --> SINK
-    LIFE --> FAILURE
-    TARGET --> SINK
-    TARGET --> LIFE
-    TARGET --> FAILURE
-    ROT --> SINK
-    ROT --> FAILURE
-    ROT --> LIFE
-    ROT --> TARGET
-    DAILY --> SINK
-    DAILY --> FAILURE
-    DAILY --> LIFE
-    DAILY --> TARGET
-    DAILY --> CLOCK
-    CALLBACK --> SINK
-    RING --> SINK
-    BASE --> SINK
-    BASE --> CLOCKTYPES
-    BASE --> CLOCK
-    LOGGER --> BASE
-    LOGGER --> CLOCKTYPES
-    LOGGER --> STAGING
-    QUEUE --> MESSAGE
-    QUEUE --> ASYNCTYPES
-    ASYNC --> BASE
-    ASYNC --> QUEUE
-    ASYNC --> STAGING
-    ASYNC --> CLOCKTYPES
-    ASYNC --> ASYNCTYPES
-    REGISTRY --> LOGGER
-    REGISTRY --> ASYNC
-    REGISTRY --> STDOUT
-    LOGGING --> LOGGER
-    LOGGING --> REGISTRY
-    CONFIG --> LEVEL
-    CONFIG --> REGISTRY
-    FACADE --> BASE
-    FACADE --> LOGGING
-    FACADE --> CONFIG
-    FACADE --> REGISTRY
-    FACADE --> ASYNC
-    FACADE --> LOGGER
-    FACADE --> FORMATTER
-    FACADE --> SINK
-    FACADE --> CLOCKTYPES
-    FACADE --> OSTREAM
-    FACADE --> STDOUT
-    FACADE --> FILE
-    FACADE --> ROT
-    FACADE --> DAILY
-    FACADE --> CALLBACK
-    FACADE --> RING
+    subgraph L0["L0 · 1 个单元"]
+        ylog["ylog"]
+    end
+    subgraph L1["L1 · 7 个单元"]
+        ylog_config["ylog:config"]
+        ylog_logging["ylog:logging"]
+        ylog_sink_callback["ylog:sink.callback"]
+        ylog_sink_file["ylog:sink.file"]
+        ylog_sink_file_daily["ylog:sink.file.daily"]
+        ylog_sink_file_rotating["ylog:sink.file.rotating"]
+        ylog_sink_ringbuffer["ylog:sink.ringbuffer"]
+    end
+    subgraph L2["L2 · 2 个单元"]
+        ylog_registry["ylog:registry"]
+        ylog_sink_file_target["ylog:sink.file.target"]
+    end
+    subgraph L3["L3 · 4 个单元"]
+        ylog_async["ylog:async"]
+        ylog_logger["ylog:logger"]
+        ylog_sink_file_lifecycle["ylog:sink.file.lifecycle"]
+        ylog_sink_stdout["ylog:sink.stdout"]
+    end
+    subgraph L4["L4 · 3 个单元"]
+        ylog_async_queue["ylog:async.queue"]
+        ylog_sink_ostream["ylog:sink.ostream"]
+        ylog_staging["ylog:staging"]
+    end
+    subgraph L5["L5 · 3 个单元"]
+        ylog_async_types["ylog:async.types"]
+        ylog_logger_base["ylog:logger.base"]
+        ylog_sink_failure["ylog:sink.failure"]
+    end
+    subgraph L6["L6 · 2 个单元"]
+        ylog_backtrace["ylog:backtrace"]
+        ylog_sink["ylog:sink"]
+    end
+    subgraph L7["L7 · 1 个单元"]
+        ylog_formatter["ylog:formatter"]
+    end
+    subgraph L8["L8 · 2 个单元"]
+        ylog_clock["ylog:clock"]
+        ylog_message["ylog:message"]
+    end
+    subgraph L9["L9 · 6 个单元"]
+        ylog_clock_system["ylog:clock.system"]
+        ylog_clock_tsc["ylog:clock.tsc"]
+        ylog_clock_user["ylog:clock.user"]
+        ylog_detail_platform["ylog:detail.platform"]
+        ylog_level["ylog:level"]
+        ylog_mdc["ylog:mdc"]
+    end
+    subgraph L10["L10 · 2 个单元"]
+        ylog_clock_types["ylog:clock.types"]
+        ylog_detail_mdc_text["ylog:detail.mdc_text"]
+    end
+    subgraph L11["L11 · 1 个单元"]
+        ylog_detail_errors["ylog:detail.errors"]
+    end
+    ylog --> ylog_config
+    ylog --> ylog_logging
+    ylog --> ylog_sink_callback
+    ylog --> ylog_sink_file
+    ylog --> ylog_sink_file_daily
+    ylog --> ylog_sink_file_rotating
+    ylog --> ylog_sink_ringbuffer
+    ylog_async --> ylog_async_queue
+    ylog_async --> ylog_staging
+    ylog_async_queue --> ylog_async_types
+    ylog_async_queue --> ylog_logger_base
+    ylog_backtrace --> ylog_message
+    ylog_clock --> ylog_clock_system
+    ylog_clock --> ylog_clock_tsc
+    ylog_clock --> ylog_clock_user
+    ylog_clock_system --> ylog_clock_types
+    ylog_clock_tsc --> ylog_clock_types
+    ylog_clock_types --> ylog_detail_errors
+    ylog_clock_user --> ylog_clock_types
+    ylog_config --> ylog_registry
+    ylog_formatter --> ylog_clock
+    ylog_formatter --> ylog_message
+    ylog_logger --> ylog_logger_base
+    ylog_logger --> ylog_staging
+    ylog_logger_base --> ylog_backtrace
+    ylog_logger_base --> ylog_sink
+    ylog_logging --> ylog_registry
+    ylog_mdc --> ylog_detail_mdc_text
+    ylog_message --> ylog_clock_types
+    ylog_message --> ylog_detail_platform
+    ylog_message --> ylog_level
+    ylog_message --> ylog_mdc
+    ylog_registry --> ylog_async
+    ylog_registry --> ylog_logger
+    ylog_registry --> ylog_sink_stdout
+    ylog_sink --> ylog_formatter
+    ylog_sink_callback --> ylog_sink
+    ylog_sink_failure --> ylog_sink
+    ylog_sink_file --> ylog_sink_file_target
+    ylog_sink_file_daily --> ylog_sink_file_target
+    ylog_sink_file_lifecycle --> ylog_sink_failure
+    ylog_sink_file_rotating --> ylog_sink_file_target
+    ylog_sink_file_target --> ylog_sink_file_lifecycle
+    ylog_sink_ostream --> ylog_sink_failure
+    ylog_sink_ringbuffer --> ylog_sink
+    ylog_sink_stdout --> ylog_sink_ostream
+    ylog_staging --> ylog_message
 ```
+<!-- module-graph:end -->
 
-依赖保持单向：`level` / `clock.types` → `message` → `formatter` → `sink` → `logger.base` →
-`logger` / `async` → `registry` → `logging`。`config` 与 `logging` 同层，只依赖 `level`
-与 `registry`：它把 `name=level` 折成 `Registry::set_level`，不自己碰 logger 内部。
-`staging` 只被 `logger` / `async` 使用；
-`clock` 是实现分区，只被 `formatter`、`logger.base` 与按日 sink 使用；公开面只导出
-`clock.types`。sink 家族内部，`sink.failure` / `sink.file.lifecycle` 是最底层支撑，
-`sink.file.target` 同时依赖两者，三个文件 sink 再依赖 target。`logging` 单独成区是为了
-避免 `registry` 与 `logger` 的分区循环（`default_logger()` 需要同时用到两者）。
+`logging` 单独成区是为了避免 `registry` 与 `logger` 的分区循环（`default_logger()` 需要同时用到两者）。
+这条判断只能写在这里：图上只看得到边，看不到「否则会成环」。
 
 ## 4. 核心类型职责
 

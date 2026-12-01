@@ -1,3 +1,20 @@
+# 模块依赖图检查器的判定逻辑：纯文本处理，不链接 ylog、不抛异常。
+# 它必须比下面那个 `if(YLOG_NO_EXCEPTIONS)` 更早出现——那一支会提前 return，把 gtest
+# 一侧整个挡掉，而依赖图的契约要在两条构建腿里都成立。
+add_library(module_graph_support STATIC)
+target_sources(module_graph_support
+    PUBLIC FILE_SET CXX_MODULES
+    BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/module_graph.cppm
+)
+target_compile_features(module_graph_support PUBLIC cxx_std_26)
+
+# 检查器本体：同样不链接 ylog、不依赖 gtest、不用异常，所以两条构建腿都跑它。
+add_executable(module_graph_check module_graph_cli.cpp)
+target_link_libraries(module_graph_check PRIVATE module_graph_support)
+
+add_test(NAME module_graph COMMAND module_graph_check ${PROJECT_SOURCE_DIR})
+
 # 无异常构建只跑自检程序：gtest 的 GTEST_HAS_EXCEPTIONS 与本工程的 -fno-exceptions
 # 口径不一致，且 unit_test 里有多处 EXPECT_THROW 断言配置期抛异常。
 if(YLOG_NO_EXCEPTIONS)
@@ -45,6 +62,7 @@ add_executable(unit_test
     sink_daily_test.cpp
     sink_callback_test.cpp
     sink_ringbuffer_test.cpp
+    module_graph_test.cpp
 )
 
 target_sources(unit_test
@@ -56,6 +74,7 @@ target_link_libraries(unit_test
     gtest
     gtest_main
     ylog
+    module_graph_support
 )
 
 add_test(NAME unit_test COMMAND unit_test)
