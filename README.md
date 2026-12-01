@@ -211,15 +211,26 @@ mutex 28.7% → 27.6%），说明主要热点不是 shim 造成的。
 cmake --preset gcc16-cov
 cmake --build --preset gcc16-cov
 ctest --test-dir out/build/gcc16-cov --output-on-failure
-gcovr --root . --filter 'src/' --print-summary out/build/gcc16-cov
+gcovr --root . --filter 'src/' \
+  --gcov-ignore-parse-errors negative_hits.warn \
+  --gcov-ignore-errors no_working_dir_found \
+  --print-summary out/build/gcc16-cov
 ```
 
 `gcovr` 不在 Arch 基础包里：`pacman -S gcovr`。CI 的 `coverage` job 跑同一套命令，
-行覆盖率低于 **85%** 时失败（当前 87.2%）。
+行覆盖率低于 **85%** 时失败（当前 87.1%，以 CI 为准：本机会跳过一条无法定位工作目录的
+example 记录，本地读数因此略高）。
 
-两个口径要注意：**必须合并全部 TU 的计数**——C++ 模块的函数体在导入方 TU 里 codegen，
-逐 `.gcno` 读会把 `formatter.cppm` 读成「2 行」；另外无异常变体不参与统计，否则同一份
-源码的两份计数会混在一起。分支覆盖率不设门槛，原因见 `ci.yml` 里的注释。
+三个口径要注意：
+
+- **必须合并全部 TU 的计数**——C++ 模块的函数体在导入方 TU 里 codegen，逐 `.gcno` 读会把
+  `formatter.cppm` 读成「2 行」。
+- 无异常变体不参与统计，否则同一份源码的两份计数会混在一起。
+- 上面两个 gcovr 容错开关不能省：GCC 16 在模块 TU 上会写出负计数、以及无法定位工作目录的
+  `.gcov.json.gz`（[PR68080](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=68080)），不加就
+  整批中止、一行报告都不出。前者降级为告警，后者只跳过那一条记录。
+
+分支覆盖率不设门槛，原因见 `ci.yml` 里的注释。
 
 ## 格式与静态检查
 
