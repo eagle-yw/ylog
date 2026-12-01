@@ -205,6 +205,7 @@ auto main(int argc, char** argv) -> int {
 
     std::cout << "== 声明表 ==\n";
     auto declared = module_graph::declaration{};
+    auto table_parsed = false;
     const auto table_path = root / "docs/architecture/module-graph.txt";
     if (const auto table = read_text(table_path)) {
         auto parsed = module_graph::parse_declaration(*table);
@@ -216,6 +217,7 @@ auto main(int argc, char** argv) -> int {
             }
         } else {
             declared = std::move(*parsed);
+            table_parsed = true;
         }
     } else {
         std::cout << "  · 读不到 docs/architecture/module-graph.txt\n";
@@ -223,7 +225,12 @@ auto main(int argc, char** argv) -> int {
     }
 
     std::cout << "== 比对 ==\n";
-    report(module_graph::check(declared, actual));
+    if (table_parsed) {
+        report(module_graph::check(declared, actual));
+    } else {
+        // 表没解析成功就别比对：否则一行笔误会放大成每条边都「没声明」。
+        std::cout << "  · 声明表无法解析，跳过比对\n";
+    }
 
     std::cout << "== 模块表 ==\n";
     if (const auto cmake = read_text(root / "src/CMakeLists.txt")) {
@@ -260,9 +267,13 @@ auto main(int argc, char** argv) -> int {
 
     if (suggest) {
         std::cout << "\n== 可粘进声明表的缺行（理由只能人写）==\n";
-        for (const auto& e : actual.edges) {
-            if (!std::ranges::binary_search(declared.edges, e)) {
-                std::cout << e.from << " -> " << e.to << '\n';
+        if (!table_parsed) {
+            std::cout << "声明表无法解析，没有可信的差集\n";
+        } else {
+            for (const auto& e : actual.edges) {
+                if (!std::ranges::binary_search(declared.edges, e)) {
+                    std::cout << e.from << " -> " << e.to << '\n';
+                }
             }
         }
     }

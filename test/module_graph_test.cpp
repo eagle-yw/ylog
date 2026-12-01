@@ -305,6 +305,38 @@ TEST(ModuleGraphExternalImportTest, AcceptsTheFacadeOnly) {
         module_graph::find_external_partition_imports("import ylog;\nimport std;\n").empty());
 }
 
+TEST(ModuleGraphCheckTest, ReportsEmptyDeclarationOnceInsteadOfPerEdge) {
+    const auto problems =
+        module_graph::check(module_graph::declaration{}, module_graph::build_graph(sample_units()));
+
+    ASSERT_EQ(problems.size(), 1U) << "空表不该按每条边各报一次";
+    EXPECT_TRUE(find_problem(problems, "没有任何边"));
+}
+
+TEST(ModuleGraphCheckTest, RejectsFacadeThatExportsNothing) {
+    // 导出表一空，边界就无从判定；此时全绿等于把检查静默关掉。
+    const auto units = std::vector<module_graph::unit>{
+        unit_of("module ylog;\nimport :logger;\n"),
+        unit_of("export module ylog:logger;\nimport :staging;\n"),
+        unit_of("module ylog:staging;\n"),
+    };
+
+    const auto problems =
+        module_graph::check(parse_ok("ylog -> ylog:logger\nylog:logger -> ylog:staging\n"),
+                            module_graph::build_graph(units));
+
+    EXPECT_TRUE(find_problem(problems, "没有导出任何分区"));
+}
+
+TEST(ModuleGraphCheckTest, RejectsGraphWithoutFacade) {
+    const auto units = std::vector<module_graph::unit>{unit_of("module ylog:logger;\n")};
+
+    const auto problems =
+        module_graph::check(module_graph::declaration{}, module_graph::build_graph(units));
+
+    EXPECT_TRUE(find_problem(problems, "缺少主接口单元"));
+}
+
 TEST(ModuleGraphCheckTest, DoesNotDemandWhyForDetailOrFacadeEdges) {
     const auto problems = check_problems(
         "ylog -> ylog:logger\n"

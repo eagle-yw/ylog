@@ -355,6 +355,22 @@ auto build_graph(const std::vector<unit>& units) -> graph {
 auto check(const declaration& declared, const graph& actual) -> std::vector<diagnostic> {
     auto problems = std::vector<diagnostic>{};
 
+    // 公开面是从主接口单元的导出推出来的：它一旦为空，下面那条「边界边必须写理由」
+    // 就一条都不会触发，检查器会安静地全绿通过。这比没有检查更危险，所以先钉死。
+    constexpr auto primary = std::string_view{"ylog"};
+    if (!contains(actual.partitions, primary)) {
+        problems.push_back({0, "缺少主接口单元 `ylog`：公开面无从判定"});
+    } else if (actual.public_partitions.empty()) {
+        problems.push_back({0, "主接口单元没有导出任何分区：公开/实现边界无从判定"});
+    }
+
+    // 空表同样是「表不可用」，不是 122 条缺席的边：一句话说清，别让一行笔误或一次
+    // 误清空变成上百行噪音。
+    if (declared.edges.empty() && !actual.edges.empty()) {
+        problems.push_back({0, "声明表里没有任何边：多半是空文件，先用 --suggest 建基线"});
+        return problems;
+    }
+
     for (const auto& e : declared.edges) {
         if (!contains(actual.partitions, e.from)) {
             problems.push_back({0, "未定义的分区：`" + e.from + "`"});
